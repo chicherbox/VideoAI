@@ -1,0 +1,6 @@
+# Install CUDA-enabled torch and matching torchvision separately before this file.
+# See README.md. TensorRT is optional and is not installed here.
+numpy
+opencv-python
+ultralytics
+psutil
