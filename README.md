@@ -135,11 +135,41 @@ python tools/build_release.py
 
 Результат: `dist/VideoAI_install.cmd`. ZIP встроен в CMD в base64; установщик проверяет SHA-256 и разрешённый список имён. Контрольная сумма проверяет целостность, но не является подписью издателя. Установщик не останавливает активный анализ принудительно.
 
+## Автоматическая сборка GitHub Actions
+
+Workflow: [Build CMD installer](https://github.com/chicherbox/VideoAI/actions/workflows/release.yml), файл `.github/workflows/release.yml`.
+
+- Push в `main`, pull request в `main` или ручной **Run workflow** запускают проверки и сборку на `windows-latest` с Python 3.12. На выходе артефакт с единственным `VideoAI_install.cmd`; GitHub упаковывает скачиваемый Actions-артефакт в ZIP.
+- Push тега `v*` дополнительно публикует GitHub Release и прикладывает **один CMD-файл напрямую**, без необходимости распаковывать ZIP. Тег с дефисом помечается как prerelease.
+- Ручной запуск создаёт только артефакт, релиз не публикуется. Необязательное поле `version` задаёт метку сборки.
+- Проверяются Python-синтаксис, порядок CUDA-задач с имитацией GPU, восстановление журнала, точное содержимое встроенного архива, повторяемость сборки и синтаксис установщика/помощника через Windows PowerShell 5.1.
+- CUDA, TensorRT и MSI Center не запускаются на GitHub runner: GPU-окружение не требуется для сборки CMD.
+- Actions закреплены по полным SHA и используют Node.js 24. Сборке достаточно `contents: read`; только задаче публикации тега выдаётся `contents: write`. Отдельный секрет не нужен — используется штатный `GITHUB_TOKEN`.
+- Версия и SHA исходного коммита входят в `release-info.json` внутри CMD и сохраняются в `D:\VideoAI\installed_release.json`. SHA-256 установщика выводится в сводке Actions и описании релиза.
+
+Выпуск новой версии из актуального `main`:
+
+```powershell
+git checkout main
+git pull --ff-only
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Используй новый тег для каждой новой версии. Ссылки: [GitHub Releases](https://github.com/chicherbox/VideoAI/releases), [последний стабильный CMD](https://github.com/chicherbox/VideoAI/releases/latest/download/VideoAI_install.cmd). Сборщик можно запустить локально с метаданными:
+
+```powershell
+python tools/build_release.py --version v1.0.0 --commit <полный-SHA-коммита>
+```
+
+Установщик по-прежнему использует существующий Python/CUDA/FFmpeg; он не скачивает и не устанавливает эти зависимости автоматически.
+
 ## Проверки и ограничения
 
 ```powershell
 python -m py_compile filter_people.py build_tensorrt.pyw tools/build_release.py
 python tests/test_pipeline.py
+python tests/test_release.py
 python tools/build_release.py
 ```
 

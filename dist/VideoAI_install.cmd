@@ -48,12 +48,12 @@ try {
     $hasher=[Security.Cryptography.SHA256]::Create()
     try {$hash=([BitConverter]::ToString($hasher.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()}
     finally {$hasher.Dispose()}
-    if ($hash -ne '69b934a56ec7c7f6b197f87becb75315e544a6f65fc50bc3330bb5d369ace37d') {throw 'Файл релиза повреждён: контрольная сумма не совпала.'}
+    if ($hash -ne 'f1970c104699a1f7cbaedaaf7b1c25b1b75ad4430d14a9d870c0b604c665d948') {throw 'Файл релиза повреждён: контрольная сумма не совпала.'}
     $stage=Join-Path $target ('.install_'+[Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage | Out-Null
     $zip=Join-Path $stage 'release.zip'
     [IO.File]::WriteAllBytes($zip,$bytes)
-    $allowed=@('filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt')
+    $allowed=@('filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json')
     $archive=[IO.Compression.ZipFile]::OpenRead($zip)
     try {
         if ($archive.Entries.Count -ne $allowed.Count) {throw 'Неверный состав архива.'}
@@ -81,7 +81,7 @@ try {
         } finally {if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Force}}
         $i++
     }
-    $manifest=@{installed_at=(Get-Date).ToString('o');release='VideoAI_fast';sha256=$hash;files=$allowed;backup=$backup}
+    $manifest=@{installed_at=(Get-Date).ToString('o');release='dev';commit='16d269bfee5a26cc57641845706d62e36dd85377';sha256=$hash;files=$allowed;backup=$backup}
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $target 'installed_release.json') -Encoding UTF8
 } catch {
     $reason=$_.Exception.Message
@@ -573,11 +573,13 @@ yiShbzl6TlLtSti9tO6dYDzNLIkWTbz9H6GmxOxapPYKmQoyclq+lnU9SsVxYWyda1m7Dhnq1E206lbw
 iraTNowLmRp78rXhciuoXWFq3bBTQ61440Augsx7gZkvl4v5irlVLldrSY8ZSq4/uXmJNXwWtEldrvwkX1nazBeLV9LJdpWBHa/P
 jZGTAER0uRw0gkwmPREklBtaUqltUfbX0Z4f+V2mwW5XZ8p18x5wrrRYqg8f1NY3sxf2XgYk1akfLUJLmka4yWbcOy2iGPIvo5Av
 CznDQZpkIMslii25l6otd6zFrIbp/TT1IUDH46vDYPTwyNTPZkY+APwhRu2XLXxMZC9ZjaKJezAhDZftIIPuEhreCP3Mgs7vLX9u
-rl+bvaabng4r/znYGfkEjsb2aqmbKFH91bsrt+/Ou5qO+EGnm0GXu8RBkPkPUEsBAhQDFAAAAAgAAACQXZElu7aYaAAAV2sBABAA
-AAAAAAAAAAAAAIABAAAAAGZpbHRlcl9wZW9wbGUucHlQSwECFAMUAAAACAAAAJBdxZDT3vEAAACdAQAAEQAAAAAAAAAAAAAAgAHG
-aAAAU3RhcnRfVmlkZW9BSS5jbWRQSwECFAMUAAAACAAAAJBdY/B4+vIAAAChAQAAEgAAAAAAAAAAAAAAgAHmaQAAQnVpbGRfVGVu
-c29yUlQuY21kUEsBAhQDFAAAAAgAAACQXf42QLtjCAAAExEAABIAAAAAAAAAAAAAAIABCGsAAGJ1aWxkX3RlbnNvcnJ0LnB5d1BL
-AQIUAxQAAAAIAAAAkF22NrcNNQsAAD4nAAAYAAAAAAAAAAAAAACAAZtzAABjb29sZXJfYm9vc3RfY29udHJvbC5wczFQSwECFAMU
-AAAACAAAAJBdM/HZfY8GAAB4DwAAEgAAAAAAAAAAAAAAgAEGfwAAVmlkZW9BSV9SRUFETUUudHh0UEsFBgAAAAAGAAYAgwEAAMWF
-AAAAAA==
+rl+bvaabng4r/znYGfkEjsb2aqmbKFH91bsrt+/Ou5qO+EGnm0GXu8RBkPkPUEsDBBQAAAAIAAAAkF2sBywUWwAAAGIAAAARAAAA
+cmVsZWFzZS1pbmZvLmpzb26rVkosKMjJTE4syczPU7JSUArLTEnNd/RU0lFQSs7Pzc0sAQkamqUYmVkmpaWmmiYamSUnm5qbmRha
+mJiaG5ilmBmlGpulpFiYGpubg3SVpRYVQ81KSS1TqgUAUEsBAhQDFAAAAAgAAACQXZElu7aYaAAAV2sBABAAAAAAAAAAAAAAAIAB
+AAAAAGZpbHRlcl9wZW9wbGUucHlQSwECFAMUAAAACAAAAJBdxZDT3vEAAACdAQAAEQAAAAAAAAAAAAAAgAHGaAAAU3RhcnRfVmlk
+ZW9BSS5jbWRQSwECFAMUAAAACAAAAJBdY/B4+vIAAAChAQAAEgAAAAAAAAAAAAAAgAHmaQAAQnVpbGRfVGVuc29yUlQuY21kUEsB
+AhQDFAAAAAgAAACQXf42QLtjCAAAExEAABIAAAAAAAAAAAAAAIABCGsAAGJ1aWxkX3RlbnNvcnJ0LnB5d1BLAQIUAxQAAAAIAAAA
+kF22NrcNNQsAAD4nAAAYAAAAAAAAAAAAAACAAZtzAABjb29sZXJfYm9vc3RfY29udHJvbC5wczFQSwECFAMUAAAACAAAAJBdM/HZ
+fY8GAAB4DwAAEgAAAAAAAAAAAAAAgAEGfwAAVmlkZW9BSV9SRUFETUUudHh0UEsBAhQDFAAAAAgAAACQXawHLBRbAAAAYgAAABEA
+AAAAAAAAAAAAAIABxYUAAHJlbGVhc2UtaW5mby5qc29uUEsFBgAAAAAHAAcAwgEAAE+GAAAAAA==
 #</VIDEOAI_PAYLOAD>
