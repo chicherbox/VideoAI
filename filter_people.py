@@ -19,6 +19,8 @@ for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import base64
 import csv
+import copy
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -411,8 +413,41 @@ def quiet_beep():
     except Exception:LOG.exception("Quiet beep failed")
 
 
+class ModelActivityGate:
+    """Independent inference readers; model construction/warmup is exclusive."""
+    def __init__(self):
+        self.condition=threading.Condition();self.readers=0;self.writer=False;self.waiting_writers=0
+    @contextmanager
+    def inference(self):
+        with self.condition:
+            while self.writer or self.waiting_writers:self.condition.wait(.1)
+            self.readers+=1
+        try:yield
+        finally:
+            with self.condition:self.readers-=1;self.condition.notify_all()
+    @contextmanager
+    def mutation(self):
+        with self.condition:
+            self.waiting_writers+=1
+            try:
+                while self.writer or self.readers:self.condition.wait(.1)
+                self.writer=True
+            finally:self.waiting_writers-=1
+        try:yield
+        finally:
+            with self.condition:self.writer=False;self.condition.notify_all()
+
+
+_MODEL_ACTIVITY=ModelActivityGate()
+
+
+def drain_cuda(torch):
+    synchronize=getattr(torch.cuda,'synchronize',None)
+    if synchronize is not None:synchronize()
+
+
 class CudaDetector:
-    def __init__(self, settings):
+    def __init__(self, settings,model=None):
         diagnostic_stage("import torch")
         import torch
         from ultralytics import YOLO
@@ -424,8 +459,11 @@ class CudaDetector:
         WEIGHTS.parent.mkdir(parents=True, exist_ok=True)
         # Detect API support once; do not emit deprecated options per frame.
         self.precision_args = {"quantize":16} if "quantize" in DEFAULT_CFG_DICT else {"half":True}
-        self.model = YOLO(str(WEIGHTS))
+        self.model = model if model is not None else YOLO(str(WEIGHTS))
+        DIAG.lifecycle("CUDA_MODEL_TRANSFER_BEGIN",worker=threading.current_thread().name)
         self.model.to("cuda:0")
+        DIAG.lifecycle("CUDA_MODEL_TRANSFER_END",worker=threading.current_thread().name)
+        self.warmed=False
         self.engine_shape=None;self.engine_model=None;self.engine_checked=set()
         self.max_batch=max(1,int(settings.inference_batch))
         self.torch=torch
@@ -443,8 +481,21 @@ class CudaDetector:
             return [result for start in range(0,len(frames),chunk_size)
                     for result in self.detect_batch(frames[start:start+chunk_size])]
         try:
-            with self.torch.inference_mode(),self.torch.cuda.stream(self.stream):
-                return self._detect_batch(frames)
+            shape=tuple(frames[0].shape[:2]) if hasattr(frames[0],'shape') else None
+            padded_shape=((shape[0]+31)//32*32,(shape[1]+31)//32*32) if shape else None
+            exclusive=not getattr(self,'warmed',False) or (padded_shape is not None and padded_shape not in getattr(self,'engine_checked',set()))
+            scope=_MODEL_ACTIVITY.mutation() if exclusive else _MODEL_ACTIVITY.inference()
+            with scope:
+                if exclusive:
+                    drain_cuda(self.torch)
+                    DIAG.lifecycle('MODEL_WARMUP_BEGIN',shape=shape,worker=threading.current_thread().name)
+                with self.torch.inference_mode(),self.torch.cuda.stream(self.stream):
+                    output=self._detect_batch(frames)
+                if exclusive:
+                    drain_cuda(self.torch)
+                    DIAG.lifecycle('MODEL_WARMUP_END',shape=shape,worker=threading.current_thread().name)
+                self.warmed=True
+                return output
         except self.torch.cuda.OutOfMemoryError:
             if len(frames)<=1:raise
             self.max_batch=max(1,len(frames)//2)
@@ -916,14 +967,33 @@ class VideoAssembler:
 
 
 class CudaDetectorFactory:
-    """Each CUDA worker creates and owns its own YOLO predictor."""
     def __init__(self,settings):
-        self.settings=settings;self.initialization_lock=threading.Lock()
+        import torch
+        from ultralytics import YOLO
+        self.settings=settings;self.initialization_lock=threading.Lock();self.torch=torch
+        # Read the checkpoint only once, before any decoder/CUDA worker starts.
+        # Every worker gets its own CPU-cloned object, never the shared predictor.
+        with _MODEL_ACTIVITY.mutation():
+            drain_cuda(torch)
+            DIAG.lifecycle('MODEL_CHECKPOINT_READ_BEGIN',weights=WEIGHTS)
+            WEIGHTS.parent.mkdir(parents=True,exist_ok=True)
+            self.cpu_template=YOLO(str(WEIGHTS));self.cpu_template.to('cpu')
+            DIAG.lifecycle('MODEL_CHECKPOINT_READ_END',weights=WEIGHTS)
     def __call__(self,lane):
-        # Also prevents simultaneous first-time downloads/fusion initialization.
-        with self.initialization_lock:
-            LOG.info("Create CUDA worker lane=%s",lane)
-            return CudaDetector(self.settings)
+        with self.initialization_lock,_MODEL_ACTIVITY.mutation():
+            drain_cuda(self.torch)
+            DIAG.lifecycle('MODEL_CLONE_BEGIN',worker=lane+1)
+            model=copy.deepcopy(self.cpu_template)
+            original=getattr(self.cpu_template,'model',None);cloned=getattr(model,'model',None)
+            if original is not None and cloned is not None:
+                before=list(original.parameters())+list(original.buffers())
+                after=list(cloned.parameters())+list(cloned.buffers())
+                if len(before)!=len(after) or any(a.numel() and a.data_ptr()==b.data_ptr() for a,b in zip(before,after)):
+                    raise RuntimeError('Копия YOLO разделяет тензоры с исходной моделью; запуск остановлен')
+            DIAG.lifecycle('MODEL_CLONE_END',worker=lane+1)
+            detector=CudaDetector(self.settings,model=model)
+            drain_cuda(self.torch)
+            return detector
 
 
 class CudaWorkerControl:
