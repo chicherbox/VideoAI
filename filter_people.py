@@ -19,7 +19,6 @@ for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import base64
 import csv
-import copy
 from contextlib import contextmanager
 import hashlib
 import json
@@ -966,34 +965,75 @@ class VideoAssembler:
         return written
 
 
+class GPUInferenceOwner:
+    """Only this thread constructs, uses and destroys the native detector."""
+    def __init__(self,builder,max_batch=2):
+        self.builder=builder;self.max_batch=max_batch;self.tasks=queue.Queue(maxsize=8)
+        self.ready=threading.Event();self.closed=threading.Event();self.startup_error=None
+        self.submit_lock=threading.Lock()
+        self.thread=threading.Thread(target=self._serve,name='VideoAI-GPU-owner',daemon=True)
+        self.thread.start();self.ready.wait()
+        if self.startup_error is not None:raise self.startup_error
+    def _serve(self):
+        detector=None
+        try:
+            DIAG.lifecycle('GPU_OWNER_LOAD_BEGIN')
+            detector=self.builder()
+            DIAG.lifecycle('GPU_OWNER_LOAD_END')
+        except BaseException as error:
+            self.startup_error=error;LOG.exception('GPU_OWNER_LOAD_FAILED');return
+        finally:self.ready.set()
+        try:
+            while True:
+                task=self.tasks.get()
+                if task is None:break
+                frames,response=task
+                try:
+                    DIAG.frame_event('GPU_OWNER_PREDICT_BEGIN',thread=threading.get_ident(),batch=len(frames))
+                    result=detector.detect_batch(frames)
+                    self.max_batch=getattr(detector,'max_batch',self.max_batch)
+                    response.put((True,result))
+                    DIAG.frame_event('GPU_OWNER_PREDICT_END',thread=threading.get_ident(),batch=len(frames))
+                except BaseException as error:
+                    LOG.exception('GPU_OWNER_PREDICT_FAILED');response.put((False,error))
+        finally:
+            DIAG.lifecycle('GPU_OWNER_UNLOAD_BEGIN')
+            detector=None
+            DIAG.lifecycle('GPU_OWNER_UNLOAD_END')
+    def predict(self,frames):
+        response=queue.Queue(maxsize=1)
+        with self.submit_lock:
+            if self.closed.is_set():raise RuntimeError('GPU-обработчик остановлен')
+            self.tasks.put((frames,response))
+        while True:
+            try:ok,value=response.get(timeout=.1);break
+            except queue.Empty:
+                if not self.thread.is_alive():raise RuntimeError('Поток GPU-обработчика неожиданно завершился')
+        if not ok:raise value
+        return value
+    def close(self):
+        with self.submit_lock:
+            if self.closed.is_set():return
+            self.closed.set();self.tasks.put(None)
+        self.thread.join()
+
+
+class QueuedDetector:
+    def __init__(self,owner):self.owner=owner
+    @property
+    def max_batch(self):return self.owner.max_batch
+    def detect_batch(self,frames):return self.owner.predict(frames)
+    def detect(self,frame):return self.detect_batch([frame])[0]
+
+
 class CudaDetectorFactory:
     def __init__(self,settings):
-        import torch
-        from ultralytics import YOLO
-        self.settings=settings;self.initialization_lock=threading.Lock();self.torch=torch
-        # Read the checkpoint only once, before any decoder/CUDA worker starts.
-        # Every worker gets its own CPU-cloned object, never the shared predictor.
-        with _MODEL_ACTIVITY.mutation():
-            drain_cuda(torch)
-            DIAG.lifecycle('MODEL_CHECKPOINT_READ_BEGIN',weights=WEIGHTS)
-            WEIGHTS.parent.mkdir(parents=True,exist_ok=True)
-            self.cpu_template=YOLO(str(WEIGHTS));self.cpu_template.to('cpu')
-            DIAG.lifecycle('MODEL_CHECKPOINT_READ_END',weights=WEIGHTS)
+        # No deepcopy, no checkpoint load and no tensor operations in lane threads.
+        self.owner=GPUInferenceOwner(lambda:CudaDetector(settings),settings.inference_batch)
     def __call__(self,lane):
-        with self.initialization_lock,_MODEL_ACTIVITY.mutation():
-            drain_cuda(self.torch)
-            DIAG.lifecycle('MODEL_CLONE_BEGIN',worker=lane+1)
-            model=copy.deepcopy(self.cpu_template)
-            original=getattr(self.cpu_template,'model',None);cloned=getattr(model,'model',None)
-            if original is not None and cloned is not None:
-                before=list(original.parameters())+list(original.buffers())
-                after=list(cloned.parameters())+list(cloned.buffers())
-                if len(before)!=len(after) or any(a.numel() and a.data_ptr()==b.data_ptr() for a,b in zip(before,after)):
-                    raise RuntimeError('Копия YOLO разделяет тензоры с исходной моделью; запуск остановлен')
-            DIAG.lifecycle('MODEL_CLONE_END',worker=lane+1)
-            detector=CudaDetector(self.settings,model=model)
-            drain_cuda(self.torch)
-            return detector
+        DIAG.event('CREATE_GPU_QUEUE_CLIENT',lane=lane+1,owner=self.owner.thread.name)
+        return QueuedDetector(self.owner)
+    def close(self):self.owner.close()
 
 
 class CudaWorkerControl:
@@ -1265,7 +1305,7 @@ class Analyzer(threading.Thread):
             if not torch.cuda.is_available():raise RuntimeError("Нужна CUDA-сборка PyTorch")
             torch.set_num_threads(2)
             self.detector_factory=CudaDetectorFactory(self.settings)
-            self.event("device",text=torch.cuda.get_device_name(0))
+            self.event("device",text=torch.cuda.get_device_name(0)+"; один владелец YOLO, очередь batch")
             skipped=0
             for number,source in enumerate(sources,1):
                 self.source=None;self.skip.clear();self.skip_target=None
@@ -1303,6 +1343,7 @@ class Analyzer(threading.Thread):
         finally:
             try:self.cooler.restore()
             finally:
+                if self.detector_factory is not None:self.detector_factory.close()
                 self.detector_factory=None
                 self.event("worker_finished")
 
@@ -1437,7 +1478,7 @@ class Application:
         self.choose_button=ttk.Button(file_tools,text="Выбрать MP4…",command=self.choose_file);self.choose_button.pack(side="left")
         self.folder_button=ttk.Button(file_tools,text="Все файлы папки",command=self.choose_folder);self.folder_button.pack(side="left",padx=4)
         self.mode_label=ttk.Label(file_tools,text="Вся папка");self.mode_label.pack(side="left",padx=8)
-        ttk.Label(file_tools,text="CUDA-потоки:").pack(side="left",padx=(8,2))
+        ttk.Label(file_tools,text="Потоки подачи:").pack(side="left",padx=(8,2))
         self.cuda_count=tk.IntVar(value=4)
         self.cuda_spin=ttk.Spinbox(file_tools,from_=1,to=8,width=3,textvariable=self.cuda_count)
         self.cuda_spin.pack(side="left")
@@ -1466,7 +1507,7 @@ class Application:
         ttk.Button(tools,text="Очистить зоны",command=self.clear_regions).pack(side="left",padx=3)
         self.diagnostic_button=ttk.Button(tools,text="Сохранить диагностику…",command=self.export_diagnostics)
         self.diagnostic_button.pack(side="right",padx=3)
-        self.status=ttk.Label(self.root,text="Автоматическая запись. Возврат в течение 60 с объединяет сегмент. Число CUDA-потоков можно увеличивать во время анализа.",wraplength=1080);self.status.pack(fill="x",padx=8)
+        self.status=ttk.Label(self.root,text="Автоматическая запись. Возврат в течение 60 с объединяет сегмент. Число потоков подачи можно увеличивать во время анализа.",wraplength=1080);self.status.pack(fill="x",padx=8)
         self.lm_label=ttk.Label(self.root,text="MP4 со звуком создаётся только после полного анализа. При остановке или пропуске сохраняется журнал рядом с исходником.",wraplength=1080);self.lm_label.pack(fill="x",padx=8,pady=3)
         self.cooler_label=ttk.Label(self.root,text="Cooler Boost: MSI Center 2.0.77.0; восстановление прежнего режима после остановки",wraplength=1080)
         self.cooler_label.pack(fill="x",padx=8,pady=3)
@@ -1534,7 +1575,7 @@ class Application:
             self.pause.clear();self.pause_button.config(text="Пауза");return
         try:worker_count=max(1,min(8,int(self.cuda_count.get())))
         except (ValueError,TypeError,self.tk.TclError):
-            self.status.config(text="Укажи число CUDA-потоков от 1 до 8");return
+            self.status.config(text="Укажи число потоков подачи от 1 до 8");return
         self.cuda_count.set(worker_count)
         self.progress_state.reset();self.refresh_progress()
         LOG.info("GUI start selected=%s",self.selected_file)
@@ -1562,14 +1603,14 @@ class Application:
     def apply_cuda_count(self):
         try:count=int(self.cuda_count.get())
         except (ValueError,TypeError,self.tk.TclError):
-            self.status.config(text="Укажи число CUDA-потоков от 1 до 8");return
+            self.status.config(text="Укажи число потоков подачи от 1 до 8");return
         count=max(1,min(8,count));self.cuda_count.set(count)
         if self.worker and self.worker.is_alive():
             if not self.worker.set_cuda_workers(count):
                 self.cuda_count.set(self.worker.worker_control.desired())
                 self.status.config(text="Во время разбора число потоков можно увеличивать. Для уменьшения останови обработку.")
-            else:self.status.config(text=f"Запрошено CUDA-потоков: {count}; новые запускаются без потери порядка кадров")
-        else:self.status.config(text=f"При старте будет {count} CUDA-потоков")
+            else:self.status.config(text=f"Запрошено потоков подачи: {count}; новые запускаются без потери порядка кадров")
+        else:self.status.config(text=f"При старте будет {count} потоков подачи")
 
     def toggle_pause(self):
         DIAG.event("UI_PAUSE",requested=not self.pause.is_set(),source=self.file_source)
@@ -1729,7 +1770,7 @@ class Application:
                 self.status.config(text=event["text"])
             elif kind=="cuda_workers":
                 ready=event.get("ready");requested=event.get("requested",self.cuda_count.get())
-                self.status.config(text=f"CUDA-потоки: запрошено {requested}"+(f", работают {ready}" if ready is not None else "")+". Результаты кадров сохраняются по порядку.")
+                self.status.config(text=f"Потоки подачи: запрошено {requested}"+(f", работают {ready}" if ready is not None else "")+". YOLO выполняется одним GPU-потоком; порядок кадров сохраняется.")
             elif kind in ("status","error","done"):self.status.config(text=event["text"])
             elif kind=="cooler":self.cooler_label.config(text=event["text"])
             elif kind=="beep":quiet_beep()

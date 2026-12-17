@@ -1,8 +1,7 @@
-"""Model copies must not re-read torch checkpoints or overlap active inference."""
+"""Native detector creation, prediction and cleanup stay in one owner thread."""
 import importlib.util
 from pathlib import Path
 import sys
-import tempfile
 import threading
 import types
 import unittest
@@ -14,49 +13,38 @@ spec=importlib.util.spec_from_file_location('model_app',Path(__file__).resolve()
 m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
 
 class LoadingTests(unittest.TestCase):
-    def test_one_checkpoint_load_private_models_and_exclusive_creation(self):
-        gate=m.ModelActivityGate();loaded=[];copies=[];detectors=[];errors=[]
-        class Model:
-            def __init__(self,path):
-                self.values=[1,2,3];loaded.append(path)
-                assert gate.writer and not gate.readers
-            def to(self,device):return self
-            def __deepcopy__(self,memo):
-                assert gate.writer and not gate.readers
-                clone=object.__new__(Model);clone.values=list(self.values);copies.append(clone);return clone
+    def test_one_model_and_all_native_calls_in_same_thread(self):
+        created=[];calls=[];destroyed=[];errors=[];results={}
         class Detector:
-            def __init__(self,settings,model=None):
-                assert gate.writer and not gate.readers
-                self.model=model;detectors.append(self)
-        fake_torch=types.ModuleType('torch');fake_torch.cuda=types.SimpleNamespace(synchronize=lambda:None)
-        fake_ultra=types.ModuleType('ultralytics');fake_ultra.YOLO=Model
-        with tempfile.TemporaryDirectory() as temp,patch.dict(sys.modules,{'torch':fake_torch,'ultralytics':fake_ultra}),patch.object(m,'_MODEL_ACTIVITY',gate),patch.object(m,'CudaDetector',Detector),patch.object(m,'WEIGHTS',Path(temp)/'yolo11n.pt'):
+            max_batch=2
+            def __init__(self,settings):created.append(threading.get_ident())
+            def detect_batch(self,frames):
+                calls.append(threading.get_ident());return [[value] for value in frames]
+            def __del__(self):destroyed.append(threading.get_ident())
+        with patch.object(m,'CudaDetector',Detector):
             factory=m.CudaDetectorFactory(m.Settings())
-            active=threading.Event();release=threading.Event();started=threading.Event()
-            def predict():
-                with gate.inference():active.set();release.wait(5)
-            reader=threading.Thread(target=predict);reader.start();self.assertTrue(active.wait(3))
-            def construct():
-                started.set()
-                try:factory(0)
+            def predict(lane):
+                try:results[lane]=factory(lane).detect_batch([lane,lane+10])
                 except BaseException as error:errors.append(error)
-            writer=threading.Thread(target=construct);writer.start();self.assertTrue(started.wait(3))
-            self.assertEqual(len(copies),0)
-            release.set();reader.join(3);writer.join(3)
-            self.assertFalse(reader.is_alive());self.assertFalse(writer.is_alive());self.assertFalse(errors)
-            threads=[threading.Thread(target=lambda lane=lane:factory(lane)) for lane in range(1,4)]
-            for thread in threads:thread.start()
-            for thread in threads:thread.join(3);self.assertFalse(thread.is_alive())
-            self.assertEqual(len(loaded),1);self.assertEqual(len(copies),4)
-            self.assertEqual(len({id(detector.model) for detector in detectors}),4)
-            copies[0].values.append(9);self.assertEqual(factory.cpu_template.values,[1,2,3])
-            for other in copies[1:]:self.assertEqual(other.values,[1,2,3])
+            threads=[threading.Thread(target=predict,args=(i,)) for i in range(4)]
+            try:
+                for thread in threads:thread.start()
+                for thread in threads:thread.join(5);self.assertFalse(thread.is_alive())
+            finally:factory.close()
+        self.assertFalse(errors);self.assertEqual(len(created),1);self.assertEqual(len(calls),4)
+        self.assertEqual(set(created+calls+destroyed),{factory.owner.thread.ident})
+        self.assertNotEqual(created[0],threading.get_ident())
+        for lane in range(4):self.assertEqual(results[lane],[[lane],[lane+10]])
 
-    def test_mutation_exception_releases_gate(self):
-        gate=m.ModelActivityGate()
-        with self.assertRaises(ValueError):
-            with gate.mutation():raise ValueError('failed load')
-        with gate.inference():self.assertEqual(gate.readers,1)
-        self.assertEqual(gate.readers,0);self.assertFalse(gate.writer)
+    def test_startup_error_and_prediction_error_are_forwarded(self):
+        def failed():raise ValueError('load failed')
+        with self.assertRaisesRegex(ValueError,'load failed'):m.GPUInferenceOwner(failed)
+        class Detector:
+            def detect_batch(self,frames):raise RuntimeError('predict failed')
+        owner=m.GPUInferenceOwner(Detector)
+        try:
+            with self.assertRaisesRegex(RuntimeError,'predict failed'):owner.predict([1])
+        finally:owner.close()
+        with self.assertRaisesRegex(RuntimeError,'остановлен'):owner.predict([2])
 
 if __name__=='__main__':unittest.main()

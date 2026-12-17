@@ -59,7 +59,7 @@ jobs:
         run: python tests/test_diagnostics.py
       - name: Test independent launcher and Windows Tk shutdown evidence
         run: python tests/test_shutdown.py
-      - name: Test one-time checkpoint loading and model isolation
+      - name: Test single GPU owner and queued prediction
         run: python tests/test_model_loading.py
       - name: Test installer packaging and reproducibility
         run: python tests/test_release.py
