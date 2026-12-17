@@ -14,12 +14,12 @@ m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exe
 
 class LoadingTests(unittest.TestCase):
     def test_one_model_and_all_native_calls_in_same_thread(self):
-        created=[];calls=[];destroyed=[];errors=[];results={}
+        created=[];calls=[];batches=[];destroyed=[];errors=[];results={}
         class Detector:
             max_batch=2
             def __init__(self,settings):created.append(threading.get_ident())
             def detect_batch(self,frames):
-                calls.append(threading.get_ident());return [[value] for value in frames]
+                calls.append(threading.get_ident());batches.append(len(frames));return [[value] for value in frames]
             def __del__(self):destroyed.append(threading.get_ident())
         with patch.object(m,'CudaDetector',Detector):
             factory=m.CudaDetectorFactory(m.Settings())
@@ -31,10 +31,44 @@ class LoadingTests(unittest.TestCase):
                 for thread in threads:thread.start()
                 for thread in threads:thread.join(5);self.assertFalse(thread.is_alive())
             finally:factory.close()
-        self.assertFalse(errors);self.assertEqual(len(created),1);self.assertEqual(len(calls),4)
+        self.assertFalse(errors);self.assertEqual(len(created),1);self.assertEqual(sum(batches),8)
         self.assertEqual(set(created+calls+destroyed),{factory.owner.thread.ident})
         self.assertNotEqual(created[0],threading.get_ident())
         for lane in range(4):self.assertEqual(results[lane],[[lane],[lane+10]])
+
+    def test_stop_start_reuses_model_and_owner(self):
+        created=[]
+        class Detector:
+            max_batch=4
+            def __init__(self,settings):created.append(threading.get_ident())
+            def detect_batch(self,frames):return [[x] for x in frames]
+        with patch.object(m,'CudaDetector',Detector):
+            service=m.DetectorService()
+            try:
+                first=service.acquire(m.Settings());owner=first.owner.thread.ident
+                self.assertEqual(first(0).detect_batch([1]),[[1]])
+                second=service.acquire(m.Settings())
+                self.assertIs(first,second);self.assertEqual(second.owner.thread.ident,owner)
+                self.assertEqual(second(0).detect_batch([2]),[[2]])
+                self.assertEqual(len(created),1)
+            finally:service.close()
+            self.assertFalse(first.owner.thread.is_alive())
+
+    def test_owner_merges_pending_requests_and_drains_before_close(self):
+        entered=threading.Event();release=threading.Event();batches=[]
+        class Detector:
+            max_batch=4
+            def detect_batch(self,frames):
+                batches.append(list(frames))
+                if frames==[-1]:entered.set();release.wait(5)
+                return [[x] for x in frames]
+        owner=m.GPUInferenceOwner(Detector,max_batch=4)
+        first=m.queue.Queue();owner.tasks.put(([-1],first));self.assertTrue(entered.wait(5))
+        replies=[m.queue.Queue() for _ in range(4)]
+        for index,response in enumerate(replies):owner.tasks.put(([index],response))
+        closer=threading.Thread(target=owner.close);closer.start();release.set();closer.join(5)
+        self.assertFalse(closer.is_alive());self.assertEqual(batches,[[-1],[0,1,2,3]])
+        for index,response in enumerate(replies):self.assertEqual(response.get(timeout=1),(True,[[index]]))
 
     def test_startup_error_and_prediction_error_are_forwarded(self):
         def failed():raise ValueError('load failed')

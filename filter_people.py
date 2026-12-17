@@ -262,7 +262,7 @@ class Settings:
     detector_confidence: float = 0.20
     block_frames: int = 150
     merge_gap_seconds: float = 60.0
-    inference_batch: int = 2
+    inference_batch: int = 4
     preview_fps: float = 12.0
 
 
@@ -523,6 +523,9 @@ class CudaDetector:
                         LOG.info("Using TensorRT engine %s",engine)
                 except Exception:LOG.warning("TensorRT unavailable; using PyTorch",exc_info=True)
         model=self.engine_model if self.engine_shape==shape else self.model
+        if model is not self.model and len(frames)>2:
+            return [value for start in range(0,len(frames),2)
+                    for value in self._detect_batch(frames[start:start+2])]
         args=dict(imgsz=(ph,pw),rect=True,device="cuda:0",conf=self.settings.detector_confidence,
                   classes=[0],verbose=False,save=False)
         engine_input=padded+([padded[-1]]*(2-len(padded)) if model is not self.model and len(padded)<2 else [])
@@ -984,18 +987,37 @@ class GPUInferenceOwner:
             self.startup_error=error;LOG.exception('GPU_OWNER_LOAD_FAILED');return
         finally:self.ready.set()
         try:
+            pending=None
             while True:
-                task=self.tasks.get()
+                task=pending if pending is not None else self.tasks.get()
+                pending=None
                 if task is None:break
-                frames,response=task
+                group=[task];frames=list(task[0]);deadline=time.monotonic()+.002
+                while len(frames)<self.max_batch:
+                    try:extra=self.tasks.get(timeout=max(.0001,deadline-time.monotonic()))
+                    except queue.Empty:break
+                    if extra is None:
+                        # close() queues the sentinel after all submitted work.
+                        pending=(None,None);break
+                    same_shape=(getattr(extra[0][0],'shape',None)==getattr(frames[0],'shape',None))
+                    if not same_shape or len(frames)+len(extra[0])>self.max_batch:
+                        pending=extra;break
+                    group.append(extra);frames.extend(extra[0])
+                    if time.monotonic()>=deadline:break
                 try:
-                    DIAG.frame_event('GPU_OWNER_PREDICT_BEGIN',thread=threading.get_ident(),batch=len(frames))
+                    clock=time.perf_counter()
+                    DIAG.frame_event('GPU_OWNER_PREDICT_BEGIN',thread=threading.get_ident(),batch=len(frames),requests=len(group))
                     result=detector.detect_batch(frames)
+                    if len(result)!=len(frames):raise RuntimeError('Нарушен размер GPU batch')
                     self.max_batch=getattr(detector,'max_batch',self.max_batch)
-                    response.put((True,result))
-                    DIAG.frame_event('GPU_OWNER_PREDICT_END',thread=threading.get_ident(),batch=len(frames))
+                    offset=0
+                    for chunk,response in group:
+                        response.put((True,result[offset:offset+len(chunk)]));offset+=len(chunk)
+                    DIAG.frame_event('GPU_OWNER_PREDICT_END',thread=threading.get_ident(),batch=len(frames),requests=len(group),elapsed_ms=(time.perf_counter()-clock)*1000)
                 except BaseException as error:
-                    LOG.exception('GPU_OWNER_PREDICT_FAILED');response.put((False,error))
+                    LOG.exception('GPU_OWNER_PREDICT_FAILED')
+                    for chunk,response in group:response.put((False,error))
+                if pending is not None and pending[0] is None:break
         finally:
             DIAG.lifecycle('GPU_OWNER_UNLOAD_BEGIN')
             detector=None
@@ -1034,6 +1056,22 @@ class CudaDetectorFactory:
         DIAG.event('CREATE_GPU_QUEUE_CLIENT',lane=lane+1,owner=self.owner.thread.name)
         return QueuedDetector(self.owner)
     def close(self):self.owner.close()
+
+
+class DetectorService:
+    """Retain the native model across Stop/Start; release only at app exit."""
+    def __init__(self):self.factory=None;self.settings=None;self.lock=threading.Lock()
+    def acquire(self,settings):
+        with self.lock:
+            if self.factory is None:
+                self.factory=CudaDetectorFactory(settings);self.settings=asdict(settings)
+            elif self.settings!=asdict(settings):
+                raise RuntimeError('Настройки модели изменились. Перезапусти приложение для их применения.')
+            else:DIAG.lifecycle('GPU_OWNER_REUSED',thread=self.factory.owner.thread.ident)
+            return self.factory
+    def close(self):
+        with self.lock:
+            if self.factory is not None:self.factory.close();self.factory=None
 
 
 class CudaWorkerControl:
@@ -1111,7 +1149,7 @@ class FramePipeline:
                 except queue.Empty:continue
                 if item is None:return
                 batch=[item];end=False
-                target=max(1,getattr(detector,'max_batch',1))
+                target=min(2,max(1,getattr(detector,'max_batch',1)))
                 deadline=time.monotonic()+.005
                 while len(batch)<target and not self.cancel.is_set():
                     try:extra=self.queues[lane].get(timeout=max(.0001,deadline-time.monotonic()))
@@ -1202,7 +1240,7 @@ class CoolerBoostController:
 
 class Analyzer(threading.Thread):
     """Ordered analysis journal, dynamically expandable CUDA pool, deferred assembly."""
-    def __init__(self, events, commands, stop, pause, settings, selected_file=None, cooler_boost=False, cuda_workers=4):
+    def __init__(self, events, commands, stop, pause, settings, selected_file=None, cooler_boost=False, cuda_workers=4, detector_service=None):
         super().__init__(name="VideoAI-analysis",daemon=False)
         self.events,self.commands,self.stop,self.pause=events,commands,stop,pause
         self.settings=settings
@@ -1211,7 +1249,7 @@ class Analyzer(threading.Thread):
         self.worker_control=CudaWorkerControl(cuda_workers)
         self.cooler_boost=bool(cooler_boost)
         self.cooler=CoolerBoostController(self.event)
-        self.detector_factory=None
+        self.detector_factory=None;self.detector_service=detector_service
         self.history=deque(maxlen=1)
         self.last_preview=0
         self.preview_enabled=threading.Event();self.preview_enabled.set()
@@ -1304,7 +1342,7 @@ class Analyzer(threading.Thread):
             import torch
             if not torch.cuda.is_available():raise RuntimeError("Нужна CUDA-сборка PyTorch")
             torch.set_num_threads(2)
-            self.detector_factory=CudaDetectorFactory(self.settings)
+            self.detector_factory=(self.detector_service.acquire(self.settings) if self.detector_service is not None else CudaDetectorFactory(self.settings))
             self.event("device",text=torch.cuda.get_device_name(0)+"; один владелец YOLO, очередь batch")
             skipped=0
             for number,source in enumerate(sources,1):
@@ -1343,7 +1381,7 @@ class Analyzer(threading.Thread):
         finally:
             try:self.cooler.restore()
             finally:
-                if self.detector_factory is not None:self.detector_factory.close()
+                if self.detector_factory is not None and self.detector_service is None:self.detector_factory.close()
                 self.detector_factory=None
                 self.event("worker_finished")
 
@@ -1452,7 +1490,7 @@ class Application:
         self.root.geometry("1120x920");self.root.minsize(1000,820)
         self.events=queue.Queue(maxsize=12);self.commands=queue.Queue()
         self.stop=threading.Event();self.pause=threading.Event()
-        self.worker=None;self.closing=False
+        self.worker=None;self.closing=False;self.detector_service=DetectorService()
         self.close_origin=None;self.last_input=None
         self.diagnostic_results=queue.Queue();self.diagnostic_export_running=False
         self.current=None;self.history=[];self.latest_history=[];self.live=True;self.index=0
@@ -1581,7 +1619,7 @@ class Application:
         LOG.info("GUI start selected=%s",self.selected_file)
         self.stop.clear();self.pause.clear()
         settings=Settings(**asdict(SETTINGS))
-        self.worker=Analyzer(self.events,self.commands,self.stop,self.pause,settings,self.selected_file,self.cooler_enabled.get(),worker_count)
+        self.worker=Analyzer(self.events,self.commands,self.stop,self.pause,settings,self.selected_file,self.cooler_enabled.get(),worker_count,self.detector_service)
         self.next_file_button.config(state="normal")
         self.start_button.config(state="disabled")
         self.choose_button.config(state="disabled");self.folder_button.config(state="disabled");self.cooler_check.config(state="disabled")
@@ -1814,6 +1852,9 @@ class Application:
             if not self.closing:
                 LOG.error('UNEXPECTED_MAINLOOP_RETURN source=%s',self.file_source)
                 self.stop.set();self.pause.clear()
+            self.stop.set();self.pause.clear()
+            if self.worker and self.worker.is_alive():self.worker.join()
+            self.detector_service.close()
 
 
 DIAG.instrument(globals())
