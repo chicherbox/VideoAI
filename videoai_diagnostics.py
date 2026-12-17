@@ -267,6 +267,17 @@ def export_archive(log_root,destination,current=None):
     root=Path(log_root);destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     sessions=sorted((p for p in root.iterdir() if p.is_dir()),key=lambda p:p.stat().st_mtime,reverse=True)[:3]
     if current and Path(current) not in sessions:sessions.insert(0,Path(current))
+    # A restart creates two fresh directories. Still include the previous GUI's
+    # matching observer, even if its folder is older than the last-three cutoff.
+    pids=set()
+    for folder in list(sessions):
+        try:pids.add(json.loads((folder/'session.json').read_text(encoding='utf-8'))['pid'])
+        except (OSError,ValueError,KeyError):pass
+    for state in root.glob('launcher_*/process.json'):
+        try:
+            if json.loads(state.read_text(encoding='utf-8')).get('child_pid') in pids and state.parent not in sessions:sessions.append(state.parent)
+        except (OSError,ValueError):pass
+
     temp=destination.with_suffix(destination.suffix+'.tmp');skipped=[];included=[]
     try:
         with zipfile.ZipFile(temp,'w',zipfile.ZIP_DEFLATED,compresslevel=3) as archive:

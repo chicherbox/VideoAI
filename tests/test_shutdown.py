@@ -45,6 +45,18 @@ class ShutdownTests(unittest.TestCase):
                 core();self.assertGreater(manager.sequence,n)
             finally:d.set_deep_trace(True);manager.close()
 
+    def test_archive_keeps_matching_observer_after_a_restart(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/'logs';root.mkdir()
+            for index,name in enumerate(('launcher_old','old_gui','launcher_new','new_gui')):
+                folder=root/name;folder.mkdir();(folder/'application.log').write_text('log')
+                if name=='launcher_old':(folder/'process.json').write_text(json.dumps({'child_pid':1234,'returncode':17}))
+                if name=='old_gui':(folder/'session.json').write_text(json.dumps({'pid':1234}))
+                os.utime(folder,(1000+index,1000+index))
+            result=d.export_archive(root,Path(temp)/'bundle.zip')
+            with zipfile.ZipFile(result) as z:self.assertIn('launcher_old/process.json',z.namelist())
+
     @unittest.skipUnless(sys.platform=='win32','Windows Tk lifecycle')
     def test_tk_close_has_origin_and_stacks(self):
         import types
