@@ -23,6 +23,8 @@ FRAME_LOG=logging.getLogger('VideoAI.frames')
 _CONTEXT=contextvars.ContextVar('videoai_call',default=None)
 _IDS=itertools.count(1)
 _MANAGER=None
+DEEP_TRACE=threading.Event();DEEP_TRACE.set()
+_LIFECYCLE_LOCK=threading.Lock()
 _SECRET=re.compile(r'(?i)(password|passwd|secret|token|api[_-]?key|authorization)')
 
 def summary(value,depth=0):
@@ -142,10 +144,10 @@ def start(directory,capacity=20000):
     global _MANAGER
     _MANAGER=DiagnosticManager(directory,capacity);return _MANAGER
 
-def trace(function):
+def trace(function,deep=False):
     @functools.wraps(function)
     def wrapped(*args,**kwargs):
-        if not LOG.isEnabledFor(logging.DEBUG):return function(*args,**kwargs)
+        if not LOG.isEnabledFor(logging.DEBUG) or (deep and not DEEP_TRACE.is_set()):return function(*args,**kwargs)
         call=next(_IDS);parent=_CONTEXT.get();token=_CONTEXT.set(call);clock=time.perf_counter()
         event('CALL_BEGIN',call=call,parent=parent,function=function.__qualname__,args=args,kwargs=kwargs)
         try:
@@ -176,8 +178,55 @@ def instrument(namespace):
         for name in names.split():
             target=namespace[cls]
             if hasattr(target,name):setattr(target,name,trace(getattr(target,name)))
+    detail={
+      'Application':'gui_exception export_diagnostics make_photo render normalized move_region',
+      'Analyzer':'checkpoint preview',
+      'AutomaticPresence':'update restore snapshot present pending progress reason',
+      'FrameStore':'get set last _append _apply_frame ranges',
+      'CudaWorkerControl':'increase',
+      'FramePipeline':'put report ensure_workers',
+    }
+    for cls,names in detail.items():
+        for name in names.split():
+            target=namespace[cls]
+            if hasattr(target,name):setattr(target,name,trace(getattr(target,name),deep=True))
     for name in ('collect_sources','read_rules','save_rules','open_capture','encoder_args','atomic_json','quiet_beep'):
         namespace[name]=trace(namespace[name])
+
+def set_deep_trace(enabled):
+    if enabled:DEEP_TRACE.set()
+    else:DEEP_TRACE.clear()
+    lifecycle('TRACE_MODE',enabled=bool(enabled))
+
+
+def lifecycle(kind,**values):
+    """Low-frequency exit evidence bypasses the asynchronous queue and fsyncs."""
+    data={'time':time.time(),'pid':os.getpid(),'thread':threading.current_thread().name,
+          'event':kind,**summary(values),'python_stack':traceback.format_stack(limit=25)}
+    event('LIFECYCLE',**data)
+    if _MANAGER is None:return
+    try:
+        with _LIFECYCLE_LOCK,(_MANAGER.directory/'lifecycle.log').open('a',encoding='utf-8') as out:
+            out.write(json.dumps(data,ensure_ascii=False,default=str)+'\n');out.flush();os.fsync(out.fileno())
+    except OSError:LOG.exception('Cannot persist lifecycle evidence')
+
+
+def watch_tk(root):
+    original_destroy=root.destroy;original_quit=root.quit
+    def destroy():
+        lifecycle('TK_ROOT_DESTROY_CALL')
+        return original_destroy()
+    def quit_mainloop():
+        lifecycle('TK_MAINLOOP_QUIT_CALL')
+        return original_quit()
+    root.destroy=destroy;root.quit=quit_mainloop
+    def tcl_destroy(command,operation):
+        words=root.tk.splitlist(command)
+        if '.' in words[1:]:lifecycle('TCL_ROOT_DESTROY',command=command,operation=operation)
+    name=root.register(tcl_destroy)
+    root.tk.call('trace','add','execution','destroy','enter',name)
+    lifecycle('TK_WATCH_INSTALLED')
+
 
 def command_summary(command):
     if not isinstance(command,(list,tuple)):return summary(command)

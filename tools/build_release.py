@@ -14,7 +14,7 @@ release_file=Path(args.output)
 if not release_file.is_absolute():release_file=root/release_file
 release_file.parent.mkdir(parents=True,exist_ok=True)
 release_info=json.dumps({'application':'VideoAI','version':args.version,'commit':args.commit},ensure_ascii=True,sort_keys=True).encode('utf-8')
-names=['filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
+names=['filter_people.py','videoai_diagnostics.py','videoai_launcher.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
 buffer=io.BytesIO()
 with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as archive:
     for name in names:
@@ -81,7 +81,7 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     $zip=Join-Path $stage 'release.zip'
     [IO.File]::WriteAllBytes($zip,$bytes)
-    $allowed=@('filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json')
+    $allowed=@('filter_people.py','videoai_diagnostics.py','videoai_launcher.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json')
     $archive=[IO.Compression.ZipFile]::OpenRead($zip)
     try {
         if ($archive.Entries.Count -ne $allowed.Count) {throw 'Неверный состав архива.'}
@@ -136,7 +136,7 @@ try {
         if ($command) {$python=$command.Source} else {$python=$null}
     }
     if (!$python) {throw 'Релиз установлен в D:\VideoAI. Python не найден. Нужен установленный Python с зависимостями или прежняя папка .venv.'}
-    Start-Process -FilePath $python -ArgumentList '"D:\VideoAI\filter_people.py"' -WorkingDirectory $target | Out-Null
+    Start-Process -FilePath $python -ArgumentList '"D:\VideoAI\videoai_launcher.py"' -WorkingDirectory $target | Out-Null
     Status 'Готово.' 100
     if ($transcriptStarted) {Stop-Transcript | Out-Null;$transcriptStarted=$false}
     $form.Close()
@@ -165,8 +165,8 @@ assert len(re.findall(r'(?m)^#<VIDEOAI_PS>$',raw))==1
 assert len(re.findall(r'(?m)^#</VIDEOAI_PS>$',raw))==1
 with zipfile.ZipFile(io.BytesIO(embedded)) as z:
  assert z.testzip() is None
- assert set(z.namelist())=={'filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json'}
- for name in ['filter_people.py','videoai_diagnostics.py','build_tensorrt.pyw']:compile(z.read(name).decode('utf-8'),name,'exec')
+ assert set(z.namelist())=={'filter_people.py','videoai_diagnostics.py','videoai_launcher.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json'}
+ for name in ['filter_people.py','videoai_diagnostics.py','videoai_launcher.py','build_tensorrt.pyw']:compile(z.read(name).decode('utf-8'),name,'exec')
 print('Self-extracting CMD verified:',release_file.stat().st_size,'bytes')
 
 print('Release version:',args.version,'commit:',args.commit)

@@ -1342,6 +1342,7 @@ class Application:
         self.events=queue.Queue(maxsize=12);self.commands=queue.Queue()
         self.stop=threading.Event();self.pause=threading.Event()
         self.worker=None;self.closing=False
+        self.close_origin=None;self.last_input=None
         self.diagnostic_results=queue.Queue();self.diagnostic_export_running=False
         self.current=None;self.history=[];self.latest_history=[];self.live=True;self.index=0
         self.file_source=None
@@ -1370,6 +1371,9 @@ class Application:
         self.cuda_count=tk.IntVar(value=4)
         self.cuda_spin=ttk.Spinbox(file_tools,from_=1,to=8,width=3,textvariable=self.cuda_count)
         self.cuda_spin.pack(side="left")
+        self.deep_trace=self.tk.BooleanVar(value=DIAG.DEEP_TRACE.is_set())
+        self.deep_trace.trace_add("write",lambda *args:DIAG.set_deep_trace(self.deep_trace.get()))
+        ttk.Checkbutton(file_tools,text="Трассировка функций",variable=self.deep_trace).pack(side="left",padx=6)
         self._cuda_count_changing=False
         self.cuda_count.trace_add("write",self.cuda_count_changed)
         self.progress_label=ttk.Label(self.root,text="Ожидание запуска");self.progress_label.pack(fill="x",padx=8)
@@ -1396,7 +1400,11 @@ class Application:
         self.lm_label=ttk.Label(self.root,text="MP4 со звуком создаётся только после полного анализа. При остановке или пропуске сохраняется журнал рядом с исходником.",wraplength=1080);self.lm_label.pack(fill="x",padx=8,pady=3)
         self.cooler_label=ttk.Label(self.root,text="Cooler Boost: MSI Center 2.0.77.0; восстановление прежнего режима после остановки",wraplength=1080)
         self.cooler_label.pack(fill="x",padx=8,pady=3)
-        self.root.protocol("WM_DELETE_WINDOW",self.close)
+        self.root.protocol("WM_DELETE_WINDOW",lambda:self.close(origin="WM_DELETE_WINDOW"))
+        self.root.bind_all("<ButtonPress>",self.record_window_input,add="+")
+        self.root.bind_all("<Alt-KeyPress-F4>",self.record_window_input,add="+")
+        self.root.bind("<Destroy>",self.root_destroyed,add="+")
+        DIAG.watch_tk(self.root)
         self.root.after(1,self.tick)
 
     def gui_exception(self,kind,error,tb):
@@ -1662,14 +1670,39 @@ class Application:
                 self.choose_button.config(state="normal");self.folder_button.config(state="normal");self.cooler_check.config(state="normal")
         if self.dirty:self.render();self.dirty=False
         if self.closing:
-            if not self.worker or not self.worker.is_alive():self.root.destroy();return
+            if not self.worker or not self.worker.is_alive():
+                DIAG.lifecycle("GUI_DESTROY_AFTER_WORKER",origin=self.close_origin,source=self.file_source)
+                self.root.destroy();return
         self.root.after(1,self.tick)
 
-    def close(self):
-        LOG.info("GUI close requested")
-        self.closing=True;self.stop.set();self.pause.clear();self.status.config(text="Сохраняю состояние и завершаю текущую операцию...")
+    def record_window_input(self,event):
+        self.last_input={'at':time.time(),'widget':str(event.widget),'event_type':str(event.type),
+                         'x':getattr(event,'x',None),'y':getattr(event,'y',None)}
+        DIAG.event('UI_WINDOW_INPUT',**self.last_input)
 
-    def run(self):self.root.mainloop()
+    def root_destroyed(self,event):
+        if event.widget is self.root:
+            DIAG.lifecycle('TK_ROOT_DESTROY_EVENT',requested=self.closing,origin=self.close_origin,last_input=self.last_input)
+            if not self.closing:
+                LOG.error('UNEXPECTED_ROOT_DESTROY source=%s',self.file_source)
+                self.stop.set();self.pause.clear()
+
+    def close(self,origin='python-call'):
+        DIAG.lifecycle('GUI_CLOSE_REQUEST',origin=origin,already_closing=self.closing,source=self.file_source,
+                       worker_alive=bool(self.worker and self.worker.is_alive()),last_input=self.last_input)
+        LOG.info("GUI close requested origin=%s",origin)
+        self.close_origin=origin;self.closing=True;self.stop.set();self.pause.clear()
+        self.status.config(text="Сохраняю состояние и завершаю текущую операцию...")
+
+    def run(self):
+        DIAG.lifecycle('MAINLOOP_ENTER')
+        try:self.root.mainloop()
+        finally:
+            DIAG.lifecycle('MAINLOOP_RETURN',requested=self.closing,origin=self.close_origin,
+                           worker_alive=bool(self.worker and self.worker.is_alive()),source=self.file_source)
+            if not self.closing:
+                LOG.error('UNEXPECTED_MAINLOOP_RETURN source=%s',self.file_source)
+                self.stop.set();self.pause.clear()
 
 
 DIAG.instrument(globals())
