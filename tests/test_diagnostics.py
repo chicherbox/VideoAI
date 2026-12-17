@@ -78,6 +78,21 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn('BATCH_OUTPUT',frames)
             self.assertIn('DECODE_RESULT',frames)
 
+    @unittest.skipUnless(sys.platform=='win32','Windows named mutex')
+    def test_windows_duplicate_instance_does_not_open_another_app(self):
+        import subprocess
+        root=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            script=Path(temp)/'filter_people.py'
+            self.assertTrue(diag.claim_instance(script))
+            code=("import sys,ctypes,types;sys.path.insert(0,sys.argv[1]);import videoai_diagnostics as d;"
+                  "original=ctypes.WinDLL;ui=types.SimpleNamespace(FindWindowW=lambda *a:0,ShowWindow=lambda *a:0,"
+                  "SetForegroundWindow=lambda *a:0,MessageBoxW=lambda *a:0);"
+                  "ctypes.WinDLL=lambda name,**kw:ui if name=='user32' else original(name,**kw);"
+                  "sys.exit(0 if not d.claim_instance(sys.argv[2]) else 1)")
+            result=subprocess.run([sys.executable,'-c',code,str(root),str(script)],capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+
     def test_archive_excludes_media(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);folder=root/'logs'/'session';folder.mkdir(parents=True)

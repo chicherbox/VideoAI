@@ -50,9 +50,11 @@ jobs:
           "BUILD_VERSION=$version" >> $env:GITHUB_ENV
           "artifact=VideoAI-CMD-$version-$env:GITHUB_RUN_ID" >> $env:GITHUB_OUTPUT
       - name: Check Python syntax
-        run: python -m py_compile filter_people.py build_tensorrt.pyw tools/build_release.py videoai_diagnostics.py tests/test_pipeline.py tests/test_release.py tests/test_diagnostics.py
+        run: python -m py_compile filter_people.py build_tensorrt.pyw tools/build_release.py videoai_diagnostics.py tests/test_pipeline.py tests/test_release.py tests/test_diagnostics.py tests/test_replay.py
       - name: Test ordered pipeline and resume journal (no GPU required)
         run: python tests/test_pipeline.py
+      - name: Test buffered journal replay, progress and cancellation
+        run: python tests/test_replay.py
       - name: Test persistent logging, subprocess trace and diagnostic export
         run: python tests/test_diagnostics.py
       - name: Test installer packaging and reproducibility

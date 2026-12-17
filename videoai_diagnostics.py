@@ -241,3 +241,35 @@ def export_archive(log_root,destination,current=None):
         os.replace(temp,destination)
     finally:temp.unlink(missing_ok=True)
     return str(destination)
+
+_INSTANCE_HANDLE=None
+
+def claim_instance(script):
+    """One GUI per installed script; do not hold the lock in a Python relaunch parent."""
+    global _INSTANCE_HANDLE
+    if os.name!='nt':return True
+    import atexit
+    import ctypes
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.CreateMutexW.argtypes=[wintypes.LPVOID,wintypes.BOOL,wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype=wintypes.HANDLE
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE];kernel.CloseHandle.restype=wintypes.BOOL
+    name='Local\\VideoAI.GUI.'+hashlib.sha256(str(Path(script).resolve()).casefold().encode('utf-8')).hexdigest()[:24]
+    handle=kernel.CreateMutexW(None,False,name);exists=ctypes.get_last_error()==183
+    if not handle:raise ctypes.WinError(ctypes.get_last_error())
+    if exists:
+        kernel.CloseHandle(handle);event('DUPLICATE_INSTANCE',script=str(script),mutex=name)
+        user=ctypes.WinDLL('user32',use_last_error=True)
+        user.FindWindowW.argtypes=[wintypes.LPCWSTR,wintypes.LPCWSTR];user.FindWindowW.restype=wintypes.HWND
+        user.ShowWindow.argtypes=[wintypes.HWND,ctypes.c_int];user.SetForegroundWindow.argtypes=[wintypes.HWND]
+        window=user.FindWindowW(None,'VideoAI — автоматические сегменты')
+        if window:user.ShowWindow(window,9);user.SetForegroundWindow(window)
+        else:
+            user.MessageBoxW.argtypes=[wintypes.HWND,wintypes.LPCWSTR,wintypes.LPCWSTR,ctypes.c_uint]
+            user.MessageBoxW(None,'VideoAI уже запущен. Используй открытое окно приложения.','VideoAI',0x40)
+        return False
+    _INSTANCE_HANDLE=handle
+    atexit.register(lambda:kernel.CloseHandle(handle))
+    event('INSTANCE_LOCK_ACQUIRED',mutex=name)
+    return True

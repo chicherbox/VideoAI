@@ -119,6 +119,8 @@ def diagnostic_monitor():
             if smi:
                 result=DIAG.run_process([smi,"--query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                 LOG.info("NVIDIA rc=%s %s",result.returncode,(result.stdout or result.stderr).strip())
+                owners=DIAG.run_process([smi,"--query-compute-apps=pid,process_name,used_gpu_memory","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                LOG.info("NVIDIA_PROCESSES rc=%s %s",owners.returncode,(owners.stdout or owners.stderr).strip())
         except Exception:LOG.exception("Diagnostic monitor failed")
 
 
@@ -235,6 +237,7 @@ def ensure_torch_environment():
 if __name__=="__main__":
     setup_diagnostics()
     ensure_torch_environment()
+    if not DIAG.claim_instance(__file__):raise SystemExit(0)
 diagnostic_stage("import cv2")
 
 import cv2
@@ -539,7 +542,8 @@ def cleanup_completed_logs(target,final):
 
 class FrameStore:
     """The adjacent UTF-8 JSONL .log is authoritative; SQLite is a rebuildable index."""
-    def __init__(self,source,settings):
+    def __init__(self,source,settings,checkpoint=None,event=None):
+        self.checkpoint=checkpoint or (lambda:None);self.event=event or (lambda *args,**kwargs:None)
         self.source=Path(source);self.journal_path=self.source.with_suffix('.log')
         self.target=WORK/source_relative(source);self.target.mkdir(parents=True,exist_ok=True)
         self.handle=None;self.last_sync=time.monotonic();self.last_commit=time.monotonic();self.fresh=False
@@ -592,37 +596,54 @@ class FrameStore:
         self.db.execute('INSERT INTO frames VALUES (?,?,?,?,?,?)',(row['idx'],row['raw'],row['present'],row['valid'],row['reason'],json.dumps(row['boxes'])))
         self.set('logic',row['logic'])
     def _replay(self):
-        first=self.handle.readline()
-        try:header=json.loads(first.decode('utf-8-sig'))
-        except (ValueError,UnicodeError):raise RuntimeError('Рядом с видео уже есть другой или повреждённый .log: '+str(self.journal_path))
-        if header.get('format')!='VideoAI-analysis-log' or header.get('signature')!=self.signature:
-            raise RuntimeError('Журнал принадлежит другому видео или настройкам: '+str(self.journal_path))
-        self.db.execute('DELETE FROM frames');self.db.execute('DELETE FROM metadata');self.db.execute('DELETE FROM segments')
-        self.set('signature',self.signature);expected=0;complete=False
-        while True:
-            offset=self.handle.tell();line=self.handle.readline()
-            if not line:break
-            if not line.endswith(b'\n'):
-                # Only an unfinished final write can be discarded.
-                self.handle.seek(offset);self.handle.truncate();break
-            try:row=json.loads(line.decode('utf-8'))
-            except (ValueError,UnicodeError):raise RuntimeError('Повреждена полная строка журнала на байте '+str(offset))
-            kind=row.get('type')
-            if kind=='video':
-                self.set('fps',row['fps']);self.set('count',row['count'])
-            elif kind=='frame':
-                if complete or row['idx']!=expected:raise RuntimeError('Нарушен порядок кадров в журнале')
-                self._apply_frame(row);expected+=1
-                if expected%1000==0:self.db.commit()
-            elif kind=='drop':
-                if not complete or not 0<=row['idx']<expected:raise RuntimeError('Некорректная отметка нечитаемого кадра')
-                self.db.execute('UPDATE frames SET valid=0,present=0 WHERE idx=?',(row['idx'],))
-            elif kind=='analysis_complete':
-                if row['count']!=self.get('count') or expected!=row['count']:raise RuntimeError('Журнал не содержит полного анализа')
-                complete=True;self.set('analysis_complete',True)
-            else:raise RuntimeError('Неизвестный тип записи журнала: '+str(kind))
-        self.db.commit();self.handle.seek(0,os.SEEK_END)
-        LOG.info('Journal replay source=%s checked=%s complete=%s',self.source,expected,complete)
+        size=self.journal_path.stat().st_size;clock=time.monotonic();last_report=0.;expected=0
+        def report(position,force=False):
+            nonlocal last_report
+            now=time.monotonic()
+            if not force and now-last_report<.25:return
+            last_report=now;rate=position/max(.001,now-clock)
+            diagnostic_stage('journal replay',source=str(self.source),bytes=position,total_bytes=size,frames=expected)
+            self.event('progress',phase='Восстановление журнала',done=position,total=size,rate=rate,
+                       eta=(size-position)/max(1,rate),frames=expected)
+            LOG.info('REPLAY_PROGRESS source=%s bytes=%s/%s frames=%s elapsed=%.3f',self.source,position,size,expected,now-clock)
+        self.checkpoint();report(0,True)
+        # FileIO.readline() on an unbuffered r+b handle may issue a read per byte.
+        # Keep append durability unchanged and use a separate buffered reader for replay.
+        with self.journal_path.open('rb',buffering=1024*1024) as reader:
+            first=reader.readline()
+            try:header=json.loads(first.decode('utf-8-sig'))
+            except (ValueError,UnicodeError):raise RuntimeError('Рядом с видео уже есть другой или повреждённый .log: '+str(self.journal_path))
+            if header.get('format')!='VideoAI-analysis-log' or header.get('signature')!=self.signature:
+                raise RuntimeError('Журнал принадлежит другому видео или настройкам: '+str(self.journal_path))
+            self.db.execute('DELETE FROM frames');self.db.execute('DELETE FROM metadata');self.db.execute('DELETE FROM segments')
+            self.set('signature',self.signature);complete=False;records=0
+            while True:
+                if records%256==0:self.checkpoint();report(reader.tell())
+                offset=reader.tell();line=reader.readline()
+                if not line:break
+                if not line.endswith(b'\n'):
+                    self.handle.seek(offset);self.handle.truncate();os.fsync(self.handle.fileno())
+                    LOG.warning('REPLAY_TRUNCATE_PARTIAL_LINE source=%s offset=%s removed=%s',self.source,offset,size-offset)
+                    break
+                try:row=json.loads(line.decode('utf-8'))
+                except (ValueError,UnicodeError):raise RuntimeError('Повреждена полная строка журнала на байте '+str(offset))
+                kind=row.get('type')
+                if kind=='video':
+                    self.set('fps',row['fps']);self.set('count',row['count'])
+                elif kind=='frame':
+                    if complete or row['idx']!=expected:raise RuntimeError('Нарушен порядок кадров в журнале')
+                    self._apply_frame(row);expected+=1
+                    if expected%1000==0:self.db.commit()
+                elif kind=='drop':
+                    if not complete or not 0<=row['idx']<expected:raise RuntimeError('Некорректная отметка нечитаемого кадра')
+                    self.db.execute('UPDATE frames SET valid=0,present=0 WHERE idx=?',(row['idx'],))
+                elif kind=='analysis_complete':
+                    if row['count']!=self.get('count') or expected!=row['count']:raise RuntimeError('Журнал не содержит полного анализа')
+                    complete=True;self.set('analysis_complete',True)
+                else:raise RuntimeError('Неизвестный тип записи журнала: '+str(kind))
+                records+=1
+        self.checkpoint();self.db.commit();self.handle.seek(0,os.SEEK_END);report(size,True)
+        LOG.info('REPLAY_COMPLETE source=%s checked=%s complete=%s bytes=%s elapsed=%.3f',self.source,expected,complete,size,time.monotonic()-clock)
     def video(self,fps,count):
         if self.get('count') is not None:
             if self.get('count')!=count or abs(self.get('fps')-fps)>.001:raise RuntimeError('Параметры видео изменились')
@@ -1218,7 +1239,7 @@ class Analyzer(threading.Thread):
     def process(self,source,number,total_files):
         self.rules=read_rules(source);self.history.clear()
         self.event('source',source=str(source),number=number,total=total_files,rules=self.rules)
-        store=FrameStore(source,self.settings);cap=None
+        store=FrameStore(source,self.settings,self.checkpoint,self.event);cap=None
         self.current_store=store;self.last_progress=0;self.last_preview=0
         try:
             final=final_path(source)
@@ -1273,13 +1294,18 @@ class ProgressState:
     def __init__(self):self.reset()
     def reset(self):
         self.file_number=0;self.total_files=1;self.file_fraction=0.;self.overall=0.
-        self.phase="Ожидание запуска";self.done=0;self.total=0;self.rate=0.;self.eta=None
+        self.phase="Ожидание запуска";self.done=0;self.total=0;self.rate=0.;self.eta=None;self.restored_frames=0
         self.segment={"phase":"idle","seconds":0.,"limit":60.,"number":0,"transition":"Ожидание первого появления"}
     def source(self,number,total):
         self.file_number=number;self.total_files=max(1,total);self.file_fraction=0.
-        self.phase="Подготовка";self.done=0;self.total=0;self.rate=0.;self.eta=None
+        self.phase="Подготовка";self.done=0;self.total=0;self.rate=0.;self.eta=None;self.restored_frames=0
         self.segment={"phase":"idle","seconds":0.,"limit":60.,"number":0,"transition":"Новый файл; ожидание сброшено"}
         self.advance(0.)
+    @property
+    def display_fraction(self):
+        if self.phase=="Восстановление журнала":return min(1.,self.done/max(1,self.total))
+        return self.file_fraction
+
     def advance(self,fraction):
         self.file_fraction=max(self.file_fraction,min(1.,max(0.,fraction)))
         self.overall=max(self.overall,((max(1,self.file_number)-1)+self.file_fraction)/self.total_files)
@@ -1289,7 +1315,7 @@ class ProgressState:
         if phase=="Добавление промежутка":return
         ratio=min(1.,max(0.,event["done"]/max(1,event["total"])))
         self.phase=phase;self.done=event["done"];self.total=event["total"]
-        self.rate=event.get("rate",0.);self.eta=event.get("eta")
+        self.rate=event.get("rate",0.);self.eta=event.get("eta");self.restored_frames=event.get("frames",0)
         if phase=="Анализ и запись":self.advance(.80*ratio)
         elif phase=="Сборка видео":self.advance(.80+.14*ratio)
         elif phase=="Сохранение звука":self.advance(.94+.04*ratio)
@@ -1473,7 +1499,7 @@ class Application:
         else:self.pause.set();self.pause_button.config(text="Продолжить")
 
     def draw_bar(self):
-        self.fraction=self.progress_state.file_fraction
+        self.fraction=self.progress_state.display_fraction
         w=max(1,self.bar.winfo_width());self.bar.delete("all")
         self.bar.create_rectangle(0,0,int(w*self.fraction),12,fill="#209c38",outline="")
 
@@ -1496,7 +1522,11 @@ class Application:
     def refresh_progress(self):
         model=self.progress_state
         self.draw_bar();self.draw_segment_bar()
-        self.progress_label.config(text=f"Текущий файл {model.file_fraction:7.2%}   Файл {model.file_number}/{model.total_files}   {model.phase}   {model.done}/{model.total}   {model.rate:.2f} к/с   ETA этапа {duration(model.eta)}")
+        if model.phase=='Восстановление журнала':
+            text=f"Восстановление журнала {model.display_fraction:7.2%}   {model.done/1024**2:.1f}/{model.total/1024**2:.1f} МБ   Кадров: {model.restored_frames}   {model.rate/1024**2:.1f} МБ/с   ETA {duration(model.eta)}"
+        else:
+            text=f"Текущий файл {model.file_fraction:7.2%}   Файл {model.file_number}/{model.total_files}   {model.phase}   {model.done}/{model.total}   {model.rate:.2f} к/с   ETA этапа {duration(model.eta)}"
+        self.progress_label.config(text=text)
         state=model.segment;elapsed=max(0,min(state["limit"],state["seconds"]))
         names={"waiting":"Накопление ожидания","joining":"Объединение промежутка","present":"Человек в кадре; ожидание сброшено","idle":"Ожидание следующего сегмента","closed":"Сброс; переход к следующему файлу"}
         self.segment_label.config(text=f"Сегмент {state['number']}   {names.get(state['phase'],state['phase'])}   {int(elapsed):02d} / {int(state['limit'])} с   Осталось {max(0,math.ceil(state['limit']-elapsed)):02d} с")
