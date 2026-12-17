@@ -48,6 +48,7 @@ import importlib.metadata
 import atexit
 import tempfile
 from datetime import datetime
+import videoai_diagnostics as DIAG
 
 LOG = logging.getLogger("VideoAI")
 LOG.addHandler(logging.NullHandler())
@@ -60,6 +61,7 @@ _STDERR_DUP = None
 LOG_DIRECTORY = None
 _CRASH_HANDLE = None
 _NATIVE_HANDLE = None
+_DIAGNOSTIC_MANAGER = None
 
 
 class DiagnosticStream:
@@ -82,8 +84,7 @@ class DiagnosticStream:
 
 def diagnostic_stage(stage, **values):
     DIAGNOSTIC_STATE[threading.current_thread().name]={"stage":stage,"time":time.time(),**values}
-    if "predict" not in stage.lower() and "batch" not in stage.lower() and stage!="decode begin":
-        LOG.debug("STAGE %s %s",stage,values)
+    DIAG.frame_event("STAGE",stage=stage,**values)
 
 
 def resource_snapshot():
@@ -110,22 +111,26 @@ def resource_snapshot():
 def diagnostic_monitor():
     while not DIAGNOSTIC_STOP.wait(15):
         try:
-            LOG.info("HEARTBEAT resources=%s workers=%s",resource_snapshot(),dict(DIAGNOSTIC_STATE))
+            LOG.info("HEARTBEAT resources=%s workers=%s diagnostics=%s",resource_snapshot(),dict(DIAGNOSTIC_STATE),_DIAGNOSTIC_MANAGER.stats() if _DIAGNOSTIC_MANAGER else {})
+            torch=sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_initialized():
+                LOG.info("CUDA_MEMORY allocated=%s reserved=%s peak=%s",torch.cuda.memory_allocated(),torch.cuda.memory_reserved(),torch.cuda.max_memory_allocated())
             smi=shutil.which("nvidia-smi")
             if smi:
-                result=subprocess.run([smi,"--query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                result=DIAG.run_process([smi,"--query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                 LOG.info("NVIDIA rc=%s %s",result.returncode,(result.stdout or result.stderr).strip())
         except Exception:LOG.exception("Diagnostic monitor failed")
 
 
 def setup_diagnostics():
-    global LOG_DIRECTORY,_CRASH_HANDLE,_NATIVE_HANDLE,_DIAGNOSTIC_THREAD,_STDERR_DUP
+    global LOG_DIRECTORY,_CRASH_HANDLE,_NATIVE_HANDLE,_DIAGNOSTIC_THREAD,_STDERR_DUP,_DIAGNOSTIC_MANAGER
     stamp=datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+str(os.getpid())
     roots=[Path(r"D:\VideoAI")/"logs",Path(__file__).resolve().parent/"logs",Path(tempfile.gettempdir())/"VideoAI_logs"] if os.name=="nt" else [Path(__file__).resolve().parent/"logs"]
     for root in roots:
         try:
             LOG_DIRECTORY=root/stamp;LOG_DIRECTORY.mkdir(parents=True,exist_ok=False)
-            handler=logging.handlers.RotatingFileHandler(LOG_DIRECTORY/"application.log",maxBytes=20*1024**2,backupCount=4,encoding="utf-8")
+            _DIAGNOSTIC_MANAGER=DIAG.start(LOG_DIRECTORY)
+            handler=_DIAGNOSTIC_MANAGER.handler
             break
         except OSError:LOG_DIRECTORY=None
     if LOG_DIRECTORY is None:raise RuntimeError("Не удалось создать каталог диагностического лога")
@@ -165,17 +170,15 @@ def setup_diagnostics():
         except RuntimeError:pass
         if _DIAGNOSTIC_THREAD is not None:_DIAGNOSTIC_THREAD.join(timeout=6)
         LOG.info("NORMAL PYTHON EXIT state=%s",dict(DIAGNOSTIC_STATE))
-        delete_logs=SESSION_SUCCESS.is_set() and not DIAGNOSTIC_ERRORS.is_set()
+        DIAG.event("SESSION_END",success=SESSION_SUCCESS.is_set(),errors=DIAGNOSTIC_ERRORS.is_set(),workers=dict(DIAGNOSTIC_STATE))
         faulthandler.disable()
         if _CRASH_HANDLE is not None:_CRASH_HANDLE.close()
         if _STDERR_DUP is not None:
             try:os.dup2(_STDERR_DUP,2);os.close(_STDERR_DUP)
             except OSError:pass
         if _NATIVE_HANDLE is not None:_NATIVE_HANDLE.close()
+        if _DIAGNOSTIC_MANAGER is not None:_DIAGNOSTIC_MANAGER.close()
         logging.shutdown();LOG.disabled=True
-        if delete_logs and LOG_DIRECTORY is not None:
-            try:shutil.rmtree(LOG_DIRECTORY)
-            except OSError:pass
     atexit.register(shutdown)
     LOG.info("SESSION script=%s pid=%s python=%s executable=%s platform=%s cwd=%s",__file__,os.getpid(),sys.version,sys.executable,platform.platform(),Path.cwd())
     for package in ("numpy","opencv-python","opencv-python-headless","torch","torchvision","ultralytics"):
@@ -183,6 +186,13 @@ def setup_diagnostics():
         except importlib.metadata.PackageNotFoundError:version="not installed"
         LOG.info("PACKAGE %s=%s",package,version)
     LOG.info("Initial resources %s",resource_snapshot())
+    _DIAGNOSTIC_MANAGER.write_json('environment.json',{'python':sys.version,'executable':sys.executable,'platform':platform.platform(),
+        'cwd':str(Path.cwd()),'script':str(Path(__file__).resolve()),'script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'argv':DIAG.summary(sys.argv),'resources':resource_snapshot()})
+    marker=Path(__file__).resolve().parent/'installed_release.json'
+    if marker.is_file():
+        try:LOG.info('INSTALLED_RELEASE %s',marker.read_text(encoding='utf-8-sig'))
+        except OSError:LOG.exception('Cannot read release metadata')
     _DIAGNOSTIC_THREAD=threading.Thread(target=diagnostic_monitor,name="VideoAI-diagnostics",daemon=True)
     _DIAGNOSTIC_THREAD.start()
     print("Диагностические логи: "+str(LOG_DIRECTORY))
@@ -201,13 +211,13 @@ def ensure_torch_environment():
         if candidate==current or candidate in checked or not candidate.is_file():continue
         checked.add(candidate)
         try:
-            probe=subprocess.run([str(candidate),"-c","import torch"],capture_output=True,timeout=60,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            probe=DIAG.run_process([str(candidate),"-c","import torch"],capture_output=True,timeout=60,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         except (OSError,subprocess.TimeoutExpired):continue
         if probe.returncode==0:
             print("Перезапуск VideoAI через окружение с PyTorch: "+str(candidate),flush=True)
             launcher=candidate.with_name("pythonw.exe") if Path(sys.executable).stem.lower()=="pythonw" else candidate
             if not launcher.is_file():launcher=candidate
-            raise SystemExit(subprocess.call([str(launcher),str(Path(__file__).resolve()),*sys.argv[1:]],creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)))
+            raise SystemExit(DIAG.run_process([str(launcher),str(Path(__file__).resolve()),*sys.argv[1:]],creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).returncode)
     python=str(current).replace("'","''")
     message=("Не установлен PyTorch в окружении Python:\n"+str(current)+
              "\nОкружение проекта с работающим PyTorch также не найдено."
@@ -223,8 +233,8 @@ def ensure_torch_environment():
 
 
 if __name__=="__main__":
-    ensure_torch_environment()
     setup_diagnostics()
+    ensure_torch_environment()
 diagnostic_stage("import cv2")
 
 import cv2
@@ -517,7 +527,13 @@ def cleanup_completed_logs(target,final):
     paths=list(Path(target).rglob("*.log"))
     paths.append(Path(final).with_suffix(".log"))
     for path in paths:
-        try:path.unlink(missing_ok=True)
+        try:
+            if path.is_file() and LOG_DIRECTORY is not None:
+                folder=LOG_DIRECTORY/'ffmpeg';folder.mkdir(exist_ok=True)
+                name=hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:12]+'_'+path.name
+                shutil.copyfile(path,folder/name)
+                DIAG.event('FFMPEG_LOG_PRESERVED',source=path,copy=folder/name)
+            path.unlink(missing_ok=True)
         except OSError:LOG.warning("Не удалось удалить лог завершённого видео: %s",path,exc_info=True)
 
 
@@ -567,7 +583,8 @@ class FrameStore:
             if not written:raise OSError('Не удалось дописать журнал анализа')
             offset+=written
         if sync or time.monotonic()-self.last_sync>=1:
-            os.fsync(self.handle.fileno());self.last_sync=time.monotonic()
+            clock=time.perf_counter();os.fsync(self.handle.fileno());self.last_sync=time.monotonic()
+            DIAG.frame_event("JOURNAL_FSYNC",source=self.source,elapsed_ms=(time.perf_counter()-clock)*1000)
     def _apply_frame(self,row):
         gap=row.get('fill_gap')
         if gap is not None:
@@ -637,6 +654,7 @@ class FrameStore:
                 row={'type':'frame','idx':idx,'raw':int(bool(detections)),'present':int(logic.present()),'valid':valid,
                      'reason':logic.reason(),'boxes':[{'box':list(d.box),'confidence':d.confidence} for d in detections],
                      'logic':logic.snapshot(),'fill_gap':list(gap) if gap is not None else None}
+                DIAG.frame_event("FRAME_DECISION",source=self.source,**row)
                 self._append(row);self._apply_frame(row);expected+=1
                 if expected%1000==0:self.db.commit()
             self.db.commit()
@@ -648,9 +666,11 @@ class FrameStore:
         row={'type':'frame','idx':idx,'raw':int(bool(detections)),'present':int(logic.present()),'valid':int(valid),
              'reason':logic.reason(),'boxes':[{'box':list(d.box),'confidence':d.confidence} for d in detections],
              'logic':logic.snapshot(),'fill_gap':list(gap) if gap is not None else None}
+        DIAG.frame_event("FRAME_DECISION",source=self.source,**row)
         self._append(row);self._apply_frame(row)
         if time.monotonic()-self.last_commit>=1:
-            self.db.commit();self.last_commit=time.monotonic()
+            clock=time.perf_counter();self.db.commit();self.last_commit=time.monotonic()
+            DIAG.frame_event("SQLITE_COMMIT",source=self.source,last_frame=idx,elapsed_ms=(time.perf_counter()-clock)*1000)
     def exclude_frame(self,idx):
         self._append({'type':'drop','idx':idx})
         self.db.execute('UPDATE frames SET valid=0,present=0 WHERE idx=?',(idx,));self.db.commit()
@@ -715,7 +735,7 @@ def encoder_args(width,height):
     if key not in _ENCODER_CACHE:
         nvenc=["-c:v","h264_nvenc","-preset","p4","-tune","ll","-rc","vbr","-cq","20","-b:v","0"]
         try:
-            probe=subprocess.run([str(FFMPEG),"-hide_banner","-loglevel","error","-f","lavfi",
+            probe=DIAG.run_process([str(FFMPEG),"-hide_banner","-loglevel","error","-f","lavfi",
                 "-i",f"color=size={(width+1)//2*2}x{(height+1)//2*2}:rate=1","-frames:v","1",*nvenc,
                 "-pix_fmt","yuv420p","-f","null","-"],capture_output=True,timeout=20,
                 creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -732,14 +752,15 @@ class PartWriter:
         LOG.info("FFMPEG part=%s resolution=%sx%s fps=%s",path,width,height,fps)
         self.path=path
         self.log=path.with_suffix(".log").open("wb")
-        self.process=subprocess.Popen([str(FFMPEG),"-hide_banner","-loglevel","error","-y",
+        self.process=DIAG.LoggedProcess([str(FFMPEG),"-hide_banner","-loglevel","error","-y",
             "-f","rawvideo","-pixel_format","bgr24","-video_size",f"{width}x{height}","-framerate",str(fps),"-i","pipe:0",
             "-an",*encoder_args(width,height),"-pix_fmt","yuv420p",
             "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-bf","0","-g","30","-movflags","+frag_every_frame+empty_moov+default_base_moof","-flush_packets","1",str(path)],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=self.log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
 
     def write(self,frame):
         try:
-            self.process.stdin.write(frame.tobytes());self.process.stdin.flush()
+            clock=time.perf_counter();raw=frame.tobytes();self.process.stdin.write(raw);self.process.stdin.flush()
+            DIAG.frame_event("ENCODER_FRAME",part=self.path,bytes=len(raw),shape=getattr(frame,"shape",None),elapsed_ms=(time.perf_counter()-clock)*1000)
         except (BrokenPipeError,OSError) as error:
             raise RuntimeError(f"FFmpeg: {self.path.with_suffix('.log')}") from error
 
@@ -780,7 +801,7 @@ class VideoAssembler:
         executable=FFMPEG.with_name('ffprobe.exe' if os.name=='nt' else 'ffprobe')
         if not executable.is_file():executable=Path(shutil.which('ffprobe') or str(executable))
         if not executable.is_file():raise RuntimeError('Нужен ffprobe рядом с ffmpeg')
-        result=subprocess.run([str(executable),'-v','error','-show_streams','-of','json',str(path)],capture_output=True,text=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        result=DIAG.run_process([str(executable),'-v','error','-show_streams','-of','json',str(path)],capture_output=True,text=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if result.returncode:raise RuntimeError('FFprobe: '+result.stderr[-1000:])
         return json.loads(result.stdout).get('streams',[])
     def assemble(self):
@@ -826,7 +847,7 @@ class VideoAssembler:
                 for left,right in ranges:
                     self.checkpoint();duration_seconds=(right-left+1)/self.fps
                     with (self.folder/'audio.log').open('ab') as log:
-                        process=subprocess.Popen([str(FFMPEG),'-hide_banner','-loglevel','error','-nostdin','-ss',f'{left/self.fps:.9f}','-i',str(self.source),'-map','0:a:0','-vn','-af','apad','-t',f'{duration_seconds:.9f}','-ar','48000','-ac','2','-c:a','pcm_s16le','-f','s16le','pipe:1'],stdout=subprocess.PIPE,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                        process=DIAG.LoggedProcess([str(FFMPEG),'-hide_banner','-loglevel','error','-nostdin','-ss',f'{left/self.fps:.9f}','-i',str(self.source),'-map','0:a:0','-vn','-af','apad','-t',f'{duration_seconds:.9f}','-ar','48000','-ac','2','-c:a','pcm_s16le','-f','s16le','pipe:1'],stdout=subprocess.PIPE,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                         try:
                             while True:
                                 self.checkpoint();chunk=process.stdout.read(65536)
@@ -846,7 +867,7 @@ class VideoAssembler:
         args+=['-c:v','copy','-t',f'{written/self.fps:.9f}','-movflags','+faststart',str(temporary)]
         self.event('progress',phase='Финализация MP4',done=0,total=1,rate=0,eta=None)
         with (self.folder/'mux.log').open('wb') as log:
-            process=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            process=DIAG.LoggedProcess(args,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
             if self.wait_process(process):raise RuntimeError('Ошибка завершения MP4: '+str(self.folder/'mux.log'))
         streams=self.probe(temporary)
         video=next((stream for stream in streams if stream.get('codec_type')=='video'),None)
@@ -937,7 +958,8 @@ class FramePipeline:
                 if self.cancel.is_set():return
                 self.ensure_workers()
                 diagnostic_stage('decode begin',frame=idx)
-                ok,frame=self.cap.read()
+                clock=time.perf_counter();ok,frame=self.cap.read()
+                DIAG.frame_event("DECODE_RESULT",frame=idx,readable=ok,shape=getattr(frame,"shape",None),elapsed_ms=(time.perf_counter()-clock)*1000)
                 if not ok:self.cap.set(cv2.CAP_PROP_POS_FRAMES,idx+1)
                 with self.lock:
                     # With 2 workers, indices 0/2/4 and 1/3/5 are separate lanes.
@@ -968,6 +990,8 @@ class FramePipeline:
                     if time.monotonic()>=deadline:break
                 valid=[(idx,frame) for idx,frame in batch if frame is not None]
                 diagnostic_stage('CUDA batch begin',worker=lane+1,batch=len(valid))
+                batch_clock=time.perf_counter()
+                DIAG.frame_event('BATCH_INPUT',worker=lane+1,indices=[idx for idx,_ in valid],batch=len(valid),shape=getattr(valid[0][1],'shape',None) if valid else None)
                 if valid:
                     if hasattr(detector,'detect_batch'):decisions=detector.detect_batch([frame for _,frame in valid])
                     else:decisions=[detector.detect(frame) for _,frame in valid]
@@ -978,6 +1002,7 @@ class FramePipeline:
                     for idx,frame in batch:self.results[idx]=(idx,frame,found.get(idx,[]))
                     self.condition.notify_all()
                 diagnostic_stage('CUDA batch end',worker=lane+1,batch=len(batch))
+                DIAG.frame_event('BATCH_OUTPUT',worker=lane+1,indices=[idx for idx,_ in batch],people={idx:len(found.get(idx,[])) for idx,_ in batch},elapsed_ms=(time.perf_counter()-batch_clock)*1000)
                 if end:return
         except Exception as error:
             LOG.exception('CUDA THREAD FAILED worker=%s',lane+1);self.fail(error)
@@ -1018,7 +1043,7 @@ class CoolerBoostController:
         executable=shutil.which("powershell.exe") or str(Path(os.environ.get("SystemRoot",r"C:\Windows"))/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe")
         args=[executable,"-NoProfile","-STA","-ExecutionPolicy","Bypass","-File",str(self.script),"-Action",action,"-StatePath",str(self.state),"-OwnerProcessId",str(os.getpid())]
         LOG.info("Cooler Boost action=%s",action)
-        result=subprocess.run(args,capture_output=True,text=True,encoding="utf-8-sig",errors="replace",timeout=60,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        result=DIAG.run_process(args,capture_output=True,text=True,encoding="utf-8-sig",errors="replace",timeout=60,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         LOG.info("Cooler Boost rc=%s stdout=%s stderr=%s",result.returncode,result.stdout[-4000:],result.stderr[-2000:])
         try:data=json.loads(result.stdout.strip().lstrip("\ufeff"))
         except ValueError:raise RuntimeError((result.stderr or result.stdout or "Пустой ответ PowerShell")[-600:])
@@ -1065,8 +1090,8 @@ class Analyzer(threading.Thread):
         self.pause_reason = ""
 
     def event(self,kind,**values):
-        if kind in ("source","error","done","worker_finished","status","device"):
-            LOG.info("EVENT %s %s",kind,values)
+        if kind!="frame":DIAG.event("EVENT",event_kind=kind,**values)
+        if kind=="error":LOG.error("ANALYSIS_ERROR %s",values)
         packet={"kind":kind,**values}
         if kind=="frame":
             # Replace the pending preview instead of accumulating stale frames.
@@ -1215,7 +1240,9 @@ class Analyzer(threading.Thread):
                 with FramePipeline(cap,start,count,self.detector_factory,self.checkpoint,self.worker_control,self.event) as pipeline:
                     for idx,frame,detections in pipeline:
                         self.checkpoint();self.apply_commands(logic,idx,store)
+                        raw_count=len(detections)
                         detections=[d for d in detections if not any(contains(zone,center(d.box)) for zone in self.rules.get('ignore',[]))]
+                        DIAG.frame_event("ZONE_FILTER",source=source,frame=idx,raw=raw_count,accepted=len(detections),ignored=raw_count-len(detections))
                         gap=logic.update(idx,detections if frame is not None else [])
                         if gap is not None:
                             logic.last_transition=f'Объединены {(gap[1]-gap[0]+1)/fps:.0f} с; ожидание сброшено к 0 с'
@@ -1289,6 +1316,7 @@ class Application:
         self.events=queue.Queue(maxsize=12);self.commands=queue.Queue()
         self.stop=threading.Event();self.pause=threading.Event()
         self.worker=None;self.closing=False
+        self.diagnostic_results=queue.Queue();self.diagnostic_export_running=False
         self.current=None;self.history=[];self.latest_history=[];self.live=True;self.index=0
         self.file_source=None
         self.selected_file=None
@@ -1298,12 +1326,13 @@ class Application:
         toolbar=ttk.Frame(self.root);toolbar.pack(fill="x",padx=8,pady=5)
         self.start_button=ttk.Button(toolbar,text="Начать / продолжить",command=self.start);self.start_button.pack(side="left")
         self.pause_button=ttk.Button(toolbar,text="Пауза",command=self.toggle_pause);self.pause_button.pack(side="left",padx=4)
-        ttk.Button(toolbar,text="Остановить",command=self.stop.set).pack(side="left",padx=4)
+        ttk.Button(toolbar,text="Остановить",command=self.request_stop).pack(side="left",padx=4)
         self.next_file_button=ttk.Button(toolbar,text="Перейти к следующему файлу",command=self.next_file,state="disabled")
         self.next_file_button.pack(side="left",padx=4)
         self.live_button=ttk.Button(toolbar,text="Прямой эфир: включён",command=self.go_live)
         self.live_button.pack(side="left",padx=4)
         self.cooler_enabled=tk.BooleanVar(value=False)
+        self.cooler_enabled.trace_add("write",lambda *args:DIAG.event("UI_COOLER_SETTING",enabled=self.cooler_enabled.get()))
         self.file_label=ttk.Label(self.root,text="Один файл за раз. Вход: "+str(INPUT));self.file_label.pack(fill="x",padx=8)
         file_tools=ttk.Frame(self.root);file_tools.pack(fill="x",padx=8,pady=3)
         self.cooler_check=ttk.Checkbutton(file_tools,text="Cooler Boost",variable=self.cooler_enabled)
@@ -1335,6 +1364,8 @@ class Application:
         tools=ttk.Frame(self.root);tools.pack(fill="x",padx=8)
         ttk.Button(tools,text="Статичное фото / предмет",command=lambda:self.set_draw_mode("ignore")).pack(side="left",padx=3)
         ttk.Button(tools,text="Очистить зоны",command=self.clear_regions).pack(side="left",padx=3)
+        self.diagnostic_button=ttk.Button(tools,text="Сохранить диагностику…",command=self.export_diagnostics)
+        self.diagnostic_button.pack(side="right",padx=3)
         self.status=ttk.Label(self.root,text="Автоматическая запись. Возврат в течение 60 с объединяет сегмент. Число CUDA-потоков можно увеличивать во время анализа.",wraplength=1080);self.status.pack(fill="x",padx=8)
         self.lm_label=ttk.Label(self.root,text="MP4 со звуком создаётся только после полного анализа. При остановке или пропуске сохраняется журнал рядом с исходником.",wraplength=1080);self.lm_label.pack(fill="x",padx=8,pady=3)
         self.cooler_label=ttk.Label(self.root,text="Cooler Boost: MSI Center 2.0.77.0; восстановление прежнего режима после остановки",wraplength=1080)
@@ -1348,6 +1379,28 @@ class Application:
         try:self.status.config(text="Ошибка интерфейса. Лог: "+str(LOG_DIRECTORY))
         except Exception:pass
 
+    def request_stop(self):
+        DIAG.event('UI_STOP',source=self.file_source)
+        self.stop.set();self.pause.clear()
+
+    def export_diagnostics(self):
+        if self.diagnostic_export_running:return
+        from tkinter import filedialog
+        destination=filedialog.asksaveasfilename(parent=self.root,title='Сохранить диагностику VideoAI',
+            initialdir=str(ROOT),initialfile='VideoAI-diagnostics-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.zip',
+            defaultextension='.zip',filetypes=[('Диагностика ZIP','*.zip')])
+        if not destination:return
+        DIAG.event('UI_EXPORT_DIAGNOSTICS',destination=destination)
+        self.diagnostic_export_running=True;self.diagnostic_button.config(state='disabled')
+        self.status.config(text='Собираю диагностику в фоне; анализ продолжается...')
+        def collect():
+            try:
+                if _DIAGNOSTIC_MANAGER is None:raise RuntimeError('Диагностический лог ещё не создан')
+                result=_DIAGNOSTIC_MANAGER.export(destination);self.diagnostic_results.put((True,result))
+            except Exception as error:
+                LOG.exception('DIAGNOSTICS_EXPORT_FAILED');self.diagnostic_results.put((False,str(error)))
+        threading.Thread(target=collect,name='VideoAI-diagnostic-export',daemon=False).start()
+
     def mark_dirty(self):self.dirty=True
 
     def choose_file(self):
@@ -1356,6 +1409,7 @@ class Application:
         filename=filedialog.askopenfilename(parent=self.root,title="Выбери исходное видео MP4",
             initialdir=str(INPUT if INPUT.is_dir() else ROOT),
             filetypes=[("Видео MP4","*.mp4"),("Все файлы","*.*")])
+        DIAG.event("UI_FILE_SELECTED",filename=filename)
         if not filename:return
         try:source=collect_sources(filename)[0]
         except RuntimeError as error:self.status.config(text=str(error));return
@@ -1414,6 +1468,7 @@ class Application:
         else:self.status.config(text=f"При старте будет {count} CUDA-потоков")
 
     def toggle_pause(self):
+        DIAG.event("UI_PAUSE",requested=not self.pause.is_set(),source=self.file_source)
         if self.pause.is_set():self.pause.clear();self.pause_button.config(text="Пауза")
         else:self.pause.set();self.pause_button.config(text="Продолжить")
 
@@ -1449,6 +1504,7 @@ class Application:
 
     def go_live(self):
         self.live=not self.live
+        DIAG.event("UI_LIVE",enabled=self.live)
         if self.worker and self.worker.is_alive():
             if self.live:self.worker.preview_enabled.set()
             else:self.worker.preview_enabled.clear()
@@ -1529,6 +1585,11 @@ class Application:
         self.reason.config(text=item["reason"])
 
     def tick(self):
+        try:
+            ok,result=self.diagnostic_results.get_nowait()
+            self.diagnostic_export_running=False;self.diagnostic_button.config(state="normal")
+            self.status.config(text=("Диагностика сохранена: " if ok else "Ошибка диагностики: ")+result)
+        except queue.Empty:pass
         for _ in range(24):
             try:event=self.events.get_nowait()
             except queue.Empty:break
@@ -1579,6 +1640,9 @@ class Application:
         self.closing=True;self.stop.set();self.pause.clear();self.status.config(text="Сохраняю состояние и завершаю текущую операцию...")
 
     def run(self):self.root.mainloop()
+
+
+DIAG.instrument(globals())
 
 
 if __name__=="__main__":

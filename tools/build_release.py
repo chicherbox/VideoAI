@@ -14,7 +14,7 @@ release_file=Path(args.output)
 if not release_file.is_absolute():release_file=root/release_file
 release_file.parent.mkdir(parents=True,exist_ok=True)
 release_info=json.dumps({'application':'VideoAI','version':args.version,'commit':args.commit},ensure_ascii=True,sort_keys=True).encode('utf-8')
-names=['filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
+names=['filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
 buffer=io.BytesIO()
 with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as archive:
     for name in names:
@@ -29,6 +29,8 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $target='D:\VideoAI'
+$installLog=$null
+$transcriptStarted=$false
 $stage=$null
 $changed=New-Object System.Collections.Generic.List[string]
 $backup=$null
@@ -50,6 +52,7 @@ $bar.Size=New-Object Drawing.Size(555,22)
 $form.Controls.Add($bar)
 $form.Show()
 function Status([string]$message,[int]$percent) {
+    if ($installLog) {Add-Content -LiteralPath $installLog -Encoding UTF8 -Value ((Get-Date -Format o)+" STATUS $percent $message")}
     $label.Text=$message
     $bar.Value=$percent
     [Windows.Forms.Application]::DoEvents()
@@ -57,6 +60,11 @@ function Status([string]$message,[int]$percent) {
 try {
     if (!(Test-Path 'D:\')) {throw 'Диск D: не найден. Требуется папка D:\VideoAI.'}
     New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $logFolder=Join-Path $target 'logs\installer'
+    New-Item -ItemType Directory -Force -Path $logFolder | Out-Null
+    $installLog=Join-Path $logFolder ('install_'+(Get-Date -Format 'yyyyMMdd_HHmmss')+'_'+$PID+'.log')
+    Add-Content -LiteralPath $installLog -Encoding UTF8 -Value ((Get-Date -Format o)+" START installer=$env:VIDEOAI_INSTALLER target=$target pid=$PID")
+    try {Start-Transcript -Path ($installLog+'.txt') -Force | Out-Null;$transcriptStarted=$true} catch {}
     Status 'Проверка запущенного приложения...' 5
     $running=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction Stop |
         Where-Object {$_.CommandLine -and $_.CommandLine -match '(?i)(filter_people\.py|build_tensorrt\.pyw)'})
@@ -73,7 +81,7 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     $zip=Join-Path $stage 'release.zip'
     [IO.File]::WriteAllBytes($zip,$bytes)
-    $allowed=@('filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json')
+    $allowed=@('filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json')
     $archive=[IO.Compression.ZipFile]::OpenRead($zip)
     try {
         if ($archive.Entries.Count -ne $allowed.Count) {throw 'Неверный состав архива.'}
@@ -105,6 +113,7 @@ try {
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $target 'installed_release.json') -Encoding UTF8
 } catch {
     $reason=$_.Exception.Message
+    if ($installLog) {Add-Content -LiteralPath $installLog -Encoding UTF8 -Value ($_ | Out-String)}
     foreach ($name in $changed) {
         try {
             $old=Join-Path $backup $name
@@ -129,9 +138,12 @@ try {
     if (!$python) {throw 'Релиз установлен в D:\VideoAI. Python не найден. Нужен установленный Python с зависимостями или прежняя папка .venv.'}
     Start-Process -FilePath $python -ArgumentList '"D:\VideoAI\filter_people.py"' -WorkingDirectory $target | Out-Null
     Status 'Готово.' 100
+    if ($transcriptStarted) {Stop-Transcript | Out-Null;$transcriptStarted=$false}
     $form.Close()
 } catch {
     $form.Close()
+    if ($installLog) {Add-Content -LiteralPath $installLog -Encoding UTF8 -Value ($_ | Out-String)}
+    if ($transcriptStarted) {Stop-Transcript | Out-Null;$transcriptStarted=$false}
     [Windows.Forms.MessageBox]::Show(('Файлы установлены, но запуск не выполнен: '+$_.Exception.Message),'VideoAI') | Out-Null
     exit 1
 }
@@ -153,8 +165,8 @@ assert len(re.findall(r'(?m)^#<VIDEOAI_PS>$',raw))==1
 assert len(re.findall(r'(?m)^#</VIDEOAI_PS>$',raw))==1
 with zipfile.ZipFile(io.BytesIO(embedded)) as z:
  assert z.testzip() is None
- assert set(z.namelist())=={'filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json'}
- for name in ['filter_people.py','build_tensorrt.pyw']:compile(z.read(name).decode('utf-8'),name,'exec')
+ assert set(z.namelist())=={'filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt','release-info.json'}
+ for name in ['filter_people.py','videoai_diagnostics.py','build_tensorrt.pyw']:compile(z.read(name).decode('utf-8'),name,'exec')
 print('Self-extracting CMD verified:',release_file.stat().st_size,'bytes')
 
 print('Release version:',args.version,'commit:',args.commit)

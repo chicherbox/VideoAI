@@ -1,5 +1,6 @@
 import sys,types,importlib.util,tempfile,threading,time,queue,sqlite3
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 cv=types.ModuleType('cv2');cv.setNumThreads=lambda n:None;cv.CAP_PROP_POS_FRAMES=1
 sys.modules['cv2']=cv;sys.modules['numpy']=types.ModuleType('numpy')
 spec=importlib.util.spec_from_file_location('videoai',Path(__file__).resolve().parents[1]/'filter_people.py');m=importlib.util.module_from_spec(spec);sys.modules['videoai']=m;spec.loader.exec_module(m)

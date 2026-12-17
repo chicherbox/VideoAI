@@ -12,7 +12,7 @@ import unittest
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
-FILES=['filter_people.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
+FILES=['filter_people.py','videoai_diagnostics.py','Start_VideoAI.cmd','Build_TensorRT.cmd','build_tensorrt.pyw','cooler_boost_control.ps1','VideoAI_README.txt']
 
 class ReleaseTests(unittest.TestCase):
     def build(self,path,version='v1.2.3',commit='a'*40):

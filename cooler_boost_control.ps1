@@ -6,6 +6,19 @@ param(
     [int]$OwnerProcessId = 0
 )
 $ErrorActionPreference = 'Stop'
+$script:traceFile=$null
+try {
+    $folder=Join-Path $PSScriptRoot 'logs\cooler'
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    $script:traceFile=Join-Path $folder ('cooler_'+(Get-Date -Format 'yyyyMMdd_HHmmss')+'_'+$PID+'.log')
+} catch {}
+function Trace-UI([string]$message) {
+    if ($script:traceFile) {
+        try {[IO.File]::AppendAllText($script:traceFile,((Get-Date -Format o)+' '+$message+[Environment]::NewLine),[Text.Encoding]::UTF8)} catch {}
+    }
+}
+Trace-UI ("START action=$Action state=$StatePath owner=$OwnerProcessId pid=$PID")
+
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -13,15 +26,18 @@ $script:scenarioIds = @('Smart_Auto1','Performance_Mode_Copy1','Balanced_Mode_Co
 $script:fanIds = @('uxAutoRB','uxCoolerBoostRB','uxAdvancedRB')
 
 function Get-ById($root, [string]$id) {
+    Trace-UI "CALL Get-ById id=$id"
     $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id)
     return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
 }
 function Test-Selected($element) {
+    Trace-UI "CALL Test-Selected"
     if ($null -eq $element) { return $false }
     $pattern = $element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
     return $pattern.Current.IsSelected
 }
 function Get-SelectedId($root, $ids) {
+    Trace-UI "CALL Get-SelectedId"
     foreach ($id in $ids) {
         $element = Get-ById $root $id
         if ($element -and (Test-Selected $element)) { return $id }
@@ -29,6 +45,7 @@ function Get-SelectedId($root, $ids) {
     return $null
 }
 function Select-Id($root, [string]$id) {
+    Trace-UI "CALL Select-Id id=$id"
     $element = Get-ById $root $id
     if ($null -eq $element) { throw ('Control not found: ' + $id) }
     if (-not $element.Current.IsEnabled) { throw ('Control disabled: ' + $id) }
@@ -40,6 +57,7 @@ function Select-Id($root, [string]$id) {
     if (-not (Test-Selected $element)) { throw ('Selection was not confirmed: ' + $id) }
 }
 function Invoke-Id($root, [string]$id) {
+    Trace-UI "CALL Invoke-Id id=$id"
     $element = Get-ById $root $id
     if ($null -eq $element -or -not $element.Current.IsEnabled) { throw ('Button unavailable: ' + $id) }
     $pattern = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
@@ -47,6 +65,7 @@ function Invoke-Id($root, [string]$id) {
     Start-Sleep -Milliseconds 400
 }
 function Find-MsiWindow {
+    Trace-UI "CALL Find-MsiWindow"
     $desktop = [System.Windows.Automation.AutomationElement]::RootElement
     $windows = $desktop.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
     foreach ($window in $windows) {
@@ -59,6 +78,7 @@ function Find-MsiWindow {
     return $null
 }
 function Ensure-MsiWindow {
+    Trace-UI "CALL Ensure-MsiWindow"
     $root = Find-MsiWindow
     if ($null -eq $root) {
         $app = Get-StartApps | Where-Object { $_.Name -eq 'MSI Center' } | Select-Object -First 1
@@ -81,6 +101,7 @@ function Ensure-MsiWindow {
     return $root
 }
 function Ensure-ScenarioPage($root) {
+    Trace-UI "CALL Ensure-ScenarioPage"
     if (Get-ById $root 'Performance_Mode_Copy1') { return }
     $features = Get-ById $root 'RadioButton_Features'
     if ($features) { Select-Id $root 'RadioButton_Features' }
@@ -105,6 +126,7 @@ function Ensure-ScenarioPage($root) {
     }
 }
 function Ensure-FanPage($root) {
+    Trace-UI "CALL Ensure-FanPage"
     if (Get-ById $root 'uxCoolerBoostRB') {
         if (Get-ById $root 'Fan_RB') { Select-Id $root 'Fan_RB' }
         return
@@ -129,6 +151,7 @@ function Ensure-FanPage($root) {
     if (-not (Get-ById $root 'uxCoolerBoostRB')) { throw 'Cooler Boost control not found in Fan Speed settings.' }
 }
 function Save-State($state) {
+    Trace-UI "CALL Save-State"
     $folder = Split-Path -Parent $StatePath
     if ($folder -and -not (Test-Path -LiteralPath $folder)) { [void](New-Item -ItemType Directory -Path $folder -Force) }
     $temporary = $StatePath + '.tmp'
@@ -136,6 +159,7 @@ function Save-State($state) {
     Move-Item -LiteralPath $temporary -Destination $StatePath -Force
 }
 function Assert-StateOwner($state) {
+    Trace-UI "CALL Assert-StateOwner"
     if ($OwnerProcessId -gt 0 -and $state.owner -gt 0 -and $state.owner -ne $OwnerProcessId) {
         $other = Get-Process -Id $state.owner -ErrorAction SilentlyContinue
         # An orphaned state from a terminated Python can be recovered.
@@ -145,6 +169,7 @@ function Assert-StateOwner($state) {
     }
 }
 function Restore-State($root, $state) {
+    Trace-UI "CALL Restore-State"
     if ($state.schema -ne 1 -or $state.original_scenario -notin $script:scenarioIds) { throw 'Invalid saved Cooler Boost state.' }
     Ensure-ScenarioPage $root
     if ($state.original_fan) {
@@ -198,9 +223,11 @@ try {
     @{ status='enabled'; previous_mode=$mode; previous_scenario=$scenario; changed=($mode -ne 'uxCoolerBoostRB' -or $scenario -ne 'Performance_Mode_Copy1') } | ConvertTo-Json -Compress
     exit 0
 } catch {
+    Trace-UI ('ERROR '+($_ | Out-String))
     @{ status='error'; message=$_.Exception.Message } | ConvertTo-Json -Compress
     exit 1
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
+    Trace-UI "END action=$Action"
 }
